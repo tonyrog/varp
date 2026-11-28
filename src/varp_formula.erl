@@ -833,6 +833,8 @@ bld(X,{op,Op,A,B}, Bs) when is_atom(Op), Op =/= ',' ->
     bld(X,{lop,Op,A,B}, Bs);
 bld(X,{op,Op,A}, Bs) when is_atom(Op) ->
     bld(X,{lop,Op,A}, Bs);
+bld(X,{op,ite,C,T,E}, Bs) ->       %% wrap(C > 5 ? 1 : 0, ..)
+    bld(X,{lop,ite,C,T,E}, Bs);
 bld(X,{call,F,As}, Bs) when is_binary(F) ->
     bld(X,{p,F,As}, Bs);
 bld(_X,V,Bs) when is_binary(V) -> %% variable (and meta)
@@ -840,7 +842,9 @@ bld(_X,V,Bs) when is_binary(V) -> %% variable (and meta)
     case varp:find_decl(V,Bs#bs.decls,icase(Bs)) of
 	error ->
 	    W = eval_meta(V,Bs),
-	    if W >=0 ->
+	    if is_float(W) ->   %% define STEP 0.25; wrap(X + STEP, ..)
+		    {{flo,W},Bs};
+	       W >=0 ->
 		    N = varp_math:unsigned_size(W),
 		    const_vector(uint,W,N,Bs);
 	       W < 0 ->
@@ -3141,6 +3145,10 @@ fix_to_int(_Fun, V, Bs) ->
 %% a division or a call.  {type_of,V} is the type of a built value, the
 %% destination of wrap(E).  The result is {Type,Width}.
 %%
+type_arg({type_of,{flo,V}}, _Bs) ->
+    error({wrap_type_unknown,
+	   io_lib:format("the other side is the float literal ~p, which has "
+			 "no type of its own: say it, wrap(E, 32/fixpoint)", [V])});
 type_arg({type_of,{bool,_}}, _Bs) -> {bool,1};
 type_arg({type_of,{T,N,_}}, _Bs) -> {T,N};
 type_arg({type,PType,same}, _Bs) ->

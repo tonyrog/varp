@@ -211,6 +211,16 @@ wrap_test() ->
     ?assertEqual(1.0,  v("declare X:8/signed, Y:8/fixpoint(4); X == 17 && Y == wrap(X)", "Y")),
     ?assertError({fixpoint_to_integer,_,_},
 		 varp_tc:models("declare X:16/fixpoint(4), Y:8/signed; X == 1.5 && Y == wrap(X)")),
+    %% a define with a float value is a float literal in an argument
+    ?assertEqual(1.25, v("define STEP 0.25; " ++ D ++ "X == 1.0 && Y == wrap(X + STEP, 32/fixpoint)", "Y")),
+    ?assertEqual(0.25, v("define STEP 0.25; " ++ D ++ "X == 1.0 && Y == wrap(STEP, 32/fixpoint)", "Y")),
+    ?assertEqual(v("define STEP 0.25; " ++ D ++ "X == 32767.9 && Y == wrap(X + STEP, 32/fixpoint)", "Y"),
+		 v(D ++ "X == 32767.9 && Y == wrap(X + 0.25, 32/fixpoint)", "Y")),
+    %% ?: inside the argument, the same as wrap in the branches
+    ?assertEqual(7.0, v("declare G:32/fixpoint, X:32/fixpoint; G == 7.0 && X == wrap((G > 1.0) ? G : 0.0, 32/fixpoint)", "X")),
+    ?assertEqual(0.0, v("declare G:32/fixpoint, X:32/fixpoint; G == 0.5 && X == wrap((G > 1.0) ? G : 0.0, 32/fixpoint)", "X")),
+    ?assertEqual(v("declare G:32/fixpoint, X:32/fixpoint; G == 30000.0 && X == wrap((G > 1.0) ? G + G : 0.0, 32/fixpoint)", "X"),
+		 v("declare G:32/fixpoint, X:32/fixpoint; G == 30000.0 && X == ((G > 1.0) ? wrap(G + G, 32/fixpoint) : 0.0)", "X")),
     %% a constant factor that is a power of two is a shift of the raw bits
     ?assertEqual(3.0, v(D ++ "X == 1.5 && Y == X * 2.0", "Y")),
     ?assertEqual(0.75, v(D ++ "X == 1.5 && Y == X * 0.5", "Y")),

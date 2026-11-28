@@ -588,9 +588,17 @@ wrap_test() ->
     ?assertEqual(-3,    v("declare X:8/signed, Y:16/signed; X == -3 && Y == wrap(X)", "Y")),
     %% a constant wraps too
     ?assertEqual(44, v("declare Y:8/unsigned; Y == wrap(300, 8/unsigned)", "Y")),
+    %% an argument is a meta expression until it is built: ?: in one
+    ?assertEqual(1, v("declare C:8, Y:32; C == 7 && Y == wrap(C > 5 ? 1 : 0, 32/unsigned)", "Y")),
+    ?assertEqual(0, v("declare C:8, Y:32; C == 3 && Y == wrap(C > 5 ? 1 : 0, 32/unsigned)", "Y")),
+    ?assertEqual(256, count("declare C:8; wrap(C > 5 ? 1 : 0, 32/unsigned) >= 0")),
+    ?assertEqual(0, count("declare C:12, U:32, V:32; U == wrap((C > 5) ? C : 0, 32/unsigned) && V == ((C > 5) ? wrap(C, 32/unsigned) : 0) && U != V")),
+    ?assertEqual(1, v("declare C:12, B:4; C == 7 && B == ((wrap((C > 5 ? 1 : 0) * C, 32/unsigned) > 3) ? 1 : 0)", "B")),
+    ?assertEqual(-7, v("declare C:4/signed, Y:8/signed; C == -7 && Y == wrap(C > 5 ? 1 : C)", "Y")),
     %% the type has to come from somewhere, and has to be a type
     ?assertError({wrap_type_unknown,_}, models("declare X:8; X == 1 && wrap(X)")),
     ?assertError({wrap_type_unknown,_}, models("declare X:8, Y:8; wrap(X) == wrap(Y)")),
+    ?assertError({wrap_type_unknown,_}, models("declare X:8; 1.5 == wrap(X)")),
     ?assertError({wrap_float754,_}, models("declare X:8, Y:8; Y == wrap(X, 8/float754)")),
     ?assertError({type_expected,_,_}, models("declare X:8, Y:8; Y == wrap(X, 8)")).
 

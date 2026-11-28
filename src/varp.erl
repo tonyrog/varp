@@ -963,8 +963,18 @@ varp_run(Do, Assignments, Formula0, GOpts) ->
 	?EXCEPTION(error,Error,Trace) ->
 	    io:format("~s\n", [format_error(Error)]),
 	    %% the erlang stack trace is only useful when debugging varp
-	    %% itself, show it with --log=debug
-	    ?debug(GOpts, "~p\n", [?GET_STACK(Trace)]),
+	    %% itself, show it with --log=debug; an internal error (a
+	    %% missing clause, not a message of ours) names its frame so
+	    %% it can be reported without striking out lines
+	    Stack = ?GET_STACK(Trace),
+	    case internal_error(Error) andalso Stack of
+		[{M,F,A,Info}|_] ->
+		    io:format("internal error in ~w:~w/~w~s, "
+			      "--log debug shows the stack\n",
+			      [M, F, arity(A), frame_line(Info)]);
+		_ -> ok
+	    end,
+	    ?debug(GOpts, "~p\n", [Stack]),
 	    put(exit_code, 1),
 	    ok
     after
@@ -1060,6 +1070,28 @@ display_cprof({TCalls,Ms}) ->
 	      ok
       end, Ms).
 
+%% an error the erlang runtime raised, not one varp reports itself
+internal_error(function_clause) -> true;
+internal_error(badarg) -> true;
+internal_error(badarith) -> true;
+internal_error(undef) -> true;
+internal_error(if_clause) -> true;
+internal_error({badmatch,_}) -> true;
+internal_error({case_clause,_}) -> true;
+internal_error({badkey,_}) -> true;
+internal_error({badmap,_}) -> true;
+internal_error(_) -> false.
+
+arity(A) when is_integer(A) -> A;
+arity(Args) when is_list(Args) -> length(Args).
+
+frame_line(Info) when is_list(Info) ->
+    case lists:keyfind(line, 1, Info) of
+	{line,L} -> io_lib:format(" (line ~w)", [L]);
+	false -> ""
+    end;
+frame_line(_) -> "".
+
 format_error(Err) ->
     case Err of
 	{unbound,Var} ->
@@ -1126,8 +1158,8 @@ format_error(Err) ->
 	{cast_type_unknown,Msg} -> [Msg, "\n"];
 	{cast_literal,V,Msg} -> io_lib:format("cast of ~p: ~s\n", [V, Msg]);
 	{cast_width,{Kind,K},{T,N},Msg} ->
-	    io_lib:format("cast of a ~w bit ~s to ~w bits ~w: ~s\n",
-			  [K, operand_kind_str(Kind), N, T, Msg]);
+	    io_lib:format("cast of ~s (~w bits) to ~w bits ~w: ~s\n",
+			  [operand_kind_str(Kind), K, N, T, Msg]);
 	{wrap_float754,Msg} -> [Msg, "\n"];
 	{fits_float754,Msg} -> [Msg, "\n"];
 	{type_expected,Other,Msg} ->
