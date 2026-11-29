@@ -122,6 +122,7 @@
 	 locals=#{} :: map(), %% circuit locals kept out of the symbol table
 	 visible=#{} :: map(), %% locals declared /visible, by prefixed name
 	 subst=[],             %% var/function substitution(s)
+	 share=#{} :: map(),   %% built subterms: {Term,Subst,Meta} => value
 	 literals=#{} :: #{ atom() => true },
 	 assert=[],            %% list of assertions [A1,...An]
 	 input=[],             %% list of input modules [I1,...In]

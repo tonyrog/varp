@@ -700,3 +700,59 @@ bitwise_fold_test() ->
     ?assertEqual(16#0C, v("declare X:8, Y:8; X == 0xF3 && Y == (X ^ 0xFF)", "Y")),
     ?assertEqual(16#0C, v("declare X:8, Y:8; X == 0xF3 && Y == ~X", "Y")),
     ?assertEqual(16#F3, v("declare X:8, Y:8; X == 0xF3 && Y == ((X & 0xF0) | (X & 0x0F))", "Y")).
+
+nvars(Text, Opts) ->
+    {_, _, Bs} = varp_tc:run(Text, [{satisfy,[]}], Opts),
+    varp:get_number_of_variables(Bs#bs.vp).
+
+%% structural sharing: an equal subterm is built once
+share_test() ->
+    D = "declare X:32, Z:32, W:64, Y:64; ",
+    N1 = nvars(D ++ "Y == X * Z"),
+    N2 = nvars(D ++ "Y == (X * Z) + (X * Z)"),
+    %% one multiplier and an adder, not two multipliers
+    ?assert(N2 < N1 + N1 div 4),
+    ?assert(nvars(D ++ "Y == (X * Z) + (X * Z)", #{sharing => false}) > N2 + N1 div 2),
+    %% a define read twice costs what it costs read once
+    ?assertEqual(N2, nvars(D ++ "define F() (X * Z); Y == F() + F()")),
+    %% the operands of a ternary
+    ?assert(nvars(D ++ "Y == ((X * Z) > W ? (X * Z) : W)") < N1 + N1 div 4),
+    %% the same models with and without
+    S = "declare X:4, Z:4, Y:9; Y == (X * Z) + (X * Z)",
+    ?assertEqual(256, count(S)),
+    ?assertEqual(varp_tc:models(S, #{sharing => false}), models(S)),
+    %% the same text under another binding of a quantified index is
+    %% another term: X(i) * X(i) for i = 1 and for i = 2
+    Q = "declare X(i):3, Y(i):6; [A i=1..2] (Y(i) == X(i) * X(i))",
+    ?assertEqual(64, count(Q)),
+    ?assertEqual(varp_tc:models(Q, #{sharing => false}), models(Q)),
+    %% a destination reuses a shared value
+    A = "declare X:4, Z:4, Y:9, V:8; V = X * Z; Y == (X * Z) + V",
+    ?assertEqual(256, count(A)),
+    ?assertEqual(varp_tc:models(A, #{sharing => false}), models(A)).
+
+%% division by a constant: Y == Q*K + R, R < K instead of the divider
+const_divide_test() ->
+    Check = fun(Decl, K) ->
+		    Ks = integer_to_list(K),
+		    Ms = models(Decl ++ " Y == X / " ++ Ks ++ " and R == X % " ++ Ks),
+		    ?assertEqual(256, length(Ms)),
+		    lists:foreach(
+		      fun(M) ->
+			      X = proplists:get_value("X", M),
+			      ?assertEqual({X div K, X rem K},
+					   {proplists:get_value("Y", M),
+					    proplists:get_value("R", M)})
+		      end, Ms)
+	    end,
+    [Check("declare X:8, Y:8, R:8;", K) || K <- [1, 3, 7, 16, 250, 255]],
+    [Check("declare X:8/signed, Y:8/signed, R:8/signed;", K) || K <- [3, 7, 128]],
+    %% a fraction of the general divider, a power of two is wiring
+    N0 = nvars("declare X:32, Y:32; Y == X"),
+    ?assert(nvars("declare X:32, Y:32; Y == X / 8") =< N0),
+    ?assert(nvars("declare X:32, Y:32; Y == X % 8") =< N0),
+    ?assert(nvars("declare X:32, Y:32; Y == X / 250") * 4 <
+	    nvars("declare X:32, Y:32, Z:32; Y == X / Z")),
+    %% a zero divisor keeps the divider and its divz status
+    ?assertEqual(256, varp_tc:count("declare X:8, Y:8; Y == X / 0", #{divz => ignore})),
+    ?assertEqual(0, count("declare X:8, Y:8; Y == X / 0")).

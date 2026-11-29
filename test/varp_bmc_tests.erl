@@ -422,3 +422,32 @@ saturate_test_() ->
 	     {_, Rows} = varp_bmc:trace(M),
 	     ?assertEqual(8, length(Rows))
      end}.
+
+%% Structural sharing with the incremental database: the property of
+%% bound K builds X(K) * X(K), which is retired with the property, and
+%% the transition into K+1 needs the same term again.  Without the
+%% roll back of the table it would reuse deleted clauses.
+share_test_() ->
+    Text = "system sh {\n"
+	   "    state X:8, N:3;\n"
+	   "    input D:8;\n"
+	   "    init X == 3 and N == 0;\n"
+	   "    next next(N) == N + 1;\n"
+	   "    next next(X) == wrap(X * X + D, 8/unsigned);\n"
+	   "    reach N == 3 and (X * X) > 200;\n"
+	   "}\n",
+    Run = fun(KMax, Opts) ->
+		  {R, Ms, _} = varp_tc:run(Text, [{bmc,[{k_max,KMax}]}], Opts),
+		  case Ms of
+		      [M|_] -> {R, length(element(2, varp_bmc:trace(M)))};
+		      [] -> {R, none}
+		  end
+	  end,
+    {timeout, 300,
+     fun() ->
+	     {R1, Rows} = Run(5, #{}),
+	     ?assert(R1 =:= ?DONE orelse R1 =:= ?CONTINUE),
+	     ?assertEqual(4, Rows),   %% the run 0..3
+	     ?assertEqual({R1, Rows}, Run(5, #{sharing => false})),
+	     ?assertEqual({?INCONSISTENT, none}, Run(2, #{}))
+     end}.

@@ -290,3 +290,15 @@ system_wrap_test_() ->
 	{0, Out5} = varp_tc:cli(["bmc","--property","ov3_reach","--k-max","8",File]),
 	?assertEqual(nomatch, string:find(Out5, "counterexample"))
      end}.
+
+%% division by a constant goes through varp_arith's constant divisor
+%% with the raw constant: truncation toward zero as before
+const_divide_test() ->
+    D = "declare X:32/fixpoint, Y:32/fixpoint; ",
+    ?assertEqual(4.0, v(D ++ "X == 1000.0 && Y == X / 250.0", "Y")),
+    ?assertEqual(2.5, v(D ++ "X == 5.0 && Y == X / 2.0", "Y")),
+    ?assertEqual(0.3333282470703125, v(D ++ "X == 1.0 && Y == X / 3.0", "Y")),
+    ?assertEqual(-0.3333282470703125, v(D ++ "X == -1.0 && Y == X / 3.0", "Y")),
+    ?assertEqual(-0.5, v(D ++ "X == 1.0 && Y == X / -2.0", "Y")),
+    %% a non-integer constant: 1.5 / 0.25 = 6
+    ?assertEqual(6.0, v(D ++ "X == 1.5 && Y == X / 0.25", "Y")).

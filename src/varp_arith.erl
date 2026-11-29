@@ -298,12 +298,55 @@ sdivrem(Vp, Y, Z) ->
 
 %% widen to a common width, divide, and report division by zero
 vdivrem_status(Vp, Ys, Yn, Zs, Zn) ->
-    K = erlang:max(Yn, Zn),
-    Ys1 = vextend(uint, Ys, Yn, K),
-    Zs1 = vextend(uint, Zs, Zn, K),
-    {Qs, Rs, DivZero} = vdivrem(Vp, Ys1, Zs1),
-    set_status(Vp, DivZero, varp_nif:getopt(Vp, divz)),
-    {Qs, Rs}.
+    case vunsigned(Zs) of
+	K when is_integer(K), K > 0 ->
+	    %% no division by zero to report, as the constant status
+	    set_status(Vp, false, varp_nif:getopt(Vp, divz)),
+	    vdivrem_const(Vp, Ys, Yn, K);
+	_ ->
+	    K = erlang:max(Yn, Zn),
+	    Ys1 = vextend(uint, Ys, Yn, K),
+	    Zs1 = vextend(uint, Zs, Zn, K),
+	    {Qs, Rs, DivZero} = vdivrem(Vp, Ys1, Zs1),
+	    set_status(Vp, DivZero, varp_nif:getopt(Vp, divz)),
+	    {Qs, Rs}
+    end.
+
+%% Division by a constant K > 0.  A power of two is a shift.  Otherwise
+%% the quotient and remainder are new vectors Q and R defined by
+%%     Y == Q*K + R  and  R < K
+%% which has exactly one solution.  Q*K is a constant multiplier, a
+%% shifted add per set bit of K, where the restoring divider costs a
+%% subtractor and a multiplexer per bit of Y: about a fifth of the
+%% clauses for a 32 bit Y.  Both sums are exact (no wrap), so the
+%% equality pins Q and R.  The fixpoint X / 250.0 ends up here too,
+%% with Y shifted up and K the raw constant.
+vdivrem_const(_Vp, Ys, _Yn, 1) ->
+    {Ys, [false]};
+vdivrem_const(Vp, Ys, Yn, K) ->
+    case power_of_two(K) of
+	S when is_integer(S) ->
+	    {Rs, Qs} = lists:split(erlang:min(S, Yn), Ys),
+	    {vextend(uint, Qs, length(Qs), Yn), Rs};
+	false ->
+	    Qmax = ((1 bsl Yn) - 1) div K,
+	    Nq = erlang:max(1, varp_math:unsigned_size(Qmax)),
+	    Nr = varp_math:unsigned_size(K - 1),
+	    Qs = varp_bitvec:new(Vp, Nq),
+	    Rs = varp_bitvec:new(Vp, Nr),
+	    Kv = {uint, Nr, Kbits} = uconst(K, Nr), %% K < 2^Nr: not a power of two
+	    P = multiply(Vp, {uint,Nq,Qs}, Kv),
+	    {uint, Sn, Ss} = add(Vp, P, {uint,Nr,Rs}),
+	    N = erlang:max(Sn, Yn),
+	    Es = varp_bitvec:bitwise2(Vp, 'equ', vextend(uint, Ys, Yn, N),
+				      vextend(uint, Ss, Sn, N)),
+	    lists:foreach(fun(true) -> ok;
+			     (false) -> throw(contradiction);
+			     (E) -> varp_circuit:set(Vp, E, true)
+			  end, Es),
+	    varp_circuit:set(Vp, vlt(Vp, Rs, Kbits), true),
+	    {Qs, Rs}
+    end.
 
 %% S ? -Us : Us as a signed vector, Us is an unsigned magnitude
 apply_sign(Vp, S, Us) ->

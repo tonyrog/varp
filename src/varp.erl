@@ -464,6 +464,12 @@ global_options() ->
 	 default => false,
 	 description => "use clause hash, speed up validate."
        },
+      #{ long => "sharing",
+	 key => sharing,
+	 spec =>  {enum,[?BOOL]},
+	 default => true,
+	 description => "Build an equal subexpression once (structural sharing)."
+       },
       #{ long => "xref",
 	 key => xref,
 	 spec =>  {enum,[?BOOL]},

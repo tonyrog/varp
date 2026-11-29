@@ -147,6 +147,7 @@ search. Follow one with `bt` or `bj`:
     --gui <bool>               start the GUI                       (false)
     --starexec <bool>          report in starexec format           (false)
     --statistics <bool>        show counters                       (false)
+    --sharing <bool>           build an equal subexpression once   (true)
     --version, -V              print the version
     --help, -h[=<plugin>]      this, or a plugin's options
     --lib <dir>                circuit library, <name>.varp loaded on use
@@ -244,6 +245,21 @@ are wiring, the constant bits fold in the gates.  `&`, `|` and `^` bind
 looser than `==` (as in C), so `Y == X & M` is `(Y == X) & M`, a vector
 where a formula is expected and an error: write `Y == (X & M)`.
 
+An equal subexpression is built once: `(X * Z) + (X * Z)` costs one
+multiplier and an adder, `(X * Z) > W ? (X * Z) : W` one multiplier, and
+a `define F() (X * Z);` read twice costs what it costs read once.  The
+same text under another binding of a quantified index (`X(i) * X(i)`
+for each `i`) is another term and is built again.  `--sharing false`
+turns the sharing off, for comparison.
+
+Division by a constant is not a divider.  `X / 8` and `X % 8` are
+wiring; for another constant `K` the quotient and remainder are new
+vectors `Q` and `R` pinned by `X == Q*K + R` and `R < K`, a constant
+multiplier (a shifted add per set bit of `K`) instead of a subtractor
+and a multiplexer per bit of `X`, about a fifth of the clauses of `X / Z`
+for 32 bits.  Signed operands divide as magnitudes as before, so the
+quotient still truncates toward zero.
+
 ### Fixed point
 
 A fixed point variable is a two's complement integer read as
@@ -269,7 +285,8 @@ An integer wrapped into a fixed point type is scaled first, so
 `wrap(-3, 16/fixpoint(4))` is `-3.0`.  `+ - min max % < == ...`
 work on the scaled integers, `*` drops the low F bits of the product
 (floor), `/` is `(a << F) / b` truncating toward zero like the signed
-integer division, and `& | ^ << >>` act on the raw bits.  `floor(X)`,
+integer division (a constant divisor such as `X / 250.0` costs a constant
+multiplier, as for integers), and `& | ^ << >>` act on the raw bits.  `floor(X)`,
 `ceil(X)`, `round(X)` (half up) and `trunc(X)` (toward zero) give an
 integer; assigning a fixed point value to an integer variable without
 one of them is an error.  `sqrt(X)` is the root rounded down with the
@@ -476,6 +493,7 @@ prints a counterexample as a trace, one row per step:
                                      every clone's counters
 
     varp sat parallel --clones 8 --stat bj formula.varp
+    varp bmc --k-min 2 --k-max 2 parallel --clones 8 bj system.varp
     varp sat parallel --clones 8 saturate -k 2 bj formula.varp
     varp --method count sat order --first A,B,C parallel --clones 8 --cubes 3 bt --max 0 f.varp
 

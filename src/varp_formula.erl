@@ -821,23 +821,63 @@ bld1(F, Bs) ->
 bld(Y, Bs) ->
     bld(undefined,Y,Bs).
 
-bld(_X,undefined, Bs) -> {undefined, Bs};
-bld(X,true,Bs) ->  set(X,{bool,?T},Bs);
-bld(X,false,Bs) -> set(X,{bool,?F},Bs);
-bld(X,{literal,Y}, Bs) when is_integer(Y) -> set(X,{bool,Y},Bs); %% FIXME???
+%% Structural sharing: an operator term or a builtin call that has been
+%% built once in this build state is not built again, the same term
+%% gives the same literals.  (X*Z) + (X*Z) costs one multiplier and a
+%% define read twice costs what it costs read once.  The key carries
+%% the meta bindings and the substitutions since the same text means
+%% something else under another binding of a quantified index or a
+%% subst.  Only builds without a destination are shared: a destination
+%% ties the result to X by equality clauses, which must happen every
+%% time; it reuses a shared value when there is one.  bmc rolls the
+%% table back when it deletes the clauses of a refuted property (see
+%% varp_bmc:istep/11).  --sharing false turns it off.
+bld(X, T, Bs) ->
+    case share_key(T, Bs) of
+	false ->
+	    bld_(X, T, Bs);
+	Key ->
+	    case maps:find(Key, Bs#bs.share) of
+		{ok, V} ->
+		    set(X, V, Bs);
+		error when X =:= undefined ->
+		    {V, Bs1} = bld_(X, T, Bs),
+		    {V, Bs1#bs{ share = maps:put(Key, V, Bs1#bs.share) }};
+		error ->
+		    bld_(X, T, Bs)
+	    end
+    end.
+
+share_key(T, Bs) ->
+    case maps:get(sharing, Bs#bs.option, true) andalso shareable(T) of
+	true -> {T, Bs#bs.subst, Bs#bs.meta};
+	false -> false
+    end.
+
+%% assignments have an effect, everything else is a function of the term
+shareable({lop,Op,_,_}) -> Op =/= '=' andalso Op =/= ':=';
+shareable({lop,_Op,_}) -> true;
+shareable({lop,ite,_,_,_}) -> true;
+shareable({p,F,As}) when is_binary(F) -> builtin_function(F, length(As));
+shareable(_) -> false.
+
+bld_(_X,undefined, Bs) -> {undefined, Bs};
+bld_(X,true,Bs) ->  set(X,{bool,?T},Bs);
+bld_(X,false,Bs) -> set(X,{bool,?F},Bs);
+bld_(X,{literal,Y}, Bs) when is_integer(Y) -> set(X,{bool,Y},Bs); %% FIXME???
 %% The clauses below produce a value of their own and ignore the
 %% assignment target, build_assign/3 ties the two together.
 %% a function argument is parsed as a meta expression: an operator or
 %% a call in one builds like the formula form, fma(X, Y, -Z)
-bld(X,{op,Op,A,B}, Bs) when is_atom(Op), Op =/= ',' ->
+bld_(X,{op,Op,A,B}, Bs) when is_atom(Op), Op =/= ',' ->
     bld(X,{lop,Op,A,B}, Bs);
-bld(X,{op,Op,A}, Bs) when is_atom(Op) ->
+bld_(X,{op,Op,A}, Bs) when is_atom(Op) ->
     bld(X,{lop,Op,A}, Bs);
-bld(X,{op,ite,C,T,E}, Bs) ->       %% wrap(C > 5 ? 1 : 0, ..)
+bld_(X,{op,ite,C,T,E}, Bs) ->       %% wrap(C > 5 ? 1 : 0, ..)
     bld(X,{lop,ite,C,T,E}, Bs);
-bld(X,{call,F,As}, Bs) when is_binary(F) ->
+bld_(X,{call,F,As}, Bs) when is_binary(F) ->
     bld(X,{p,F,As}, Bs);
-bld(_X,V,Bs) when is_binary(V) -> %% variable (and meta)
+bld_(_X,V,Bs) when is_binary(V) -> %% variable (and meta)
     Arity = 0,
     case varp:find_decl(V,Bs#bs.decls,icase(Bs)) of
 	error ->
@@ -858,7 +898,7 @@ bld(_X,V,Bs) when is_binary(V) -> %% variable (and meta)
 	{ok,{PType,_Arity,Size}} ->
 	    var_vector(PType,V,Size,Bs)
     end;
-bld(_X,W,Bs) when is_integer(W) ->
+bld_(_X,W,Bs) when is_integer(W) ->
     if W < 0 ->
 	    N = varp_math:signed_size(W),
 	    const_vector(int,W,N,Bs);
@@ -867,9 +907,9 @@ bld(_X,W,Bs) when is_integer(W) ->
 	    const_vector(uint,W,N,Bs)
     end;
 %% a float meta variable, limit=4.0 on the command line
-bld(_X,W,Bs) when is_float(W) ->
+bld_(_X,W,Bs) when is_float(W) ->
     {{flo,W},Bs};
-bld(_X,{const,W}, Bs) when is_integer(W) ->
+bld_(_X,{const,W}, Bs) when is_integer(W) ->
     if W < 0 ->
 	    N = varp_math:signed_size(W),
 	    const_vector(int,W,N,Bs);
@@ -879,10 +919,10 @@ bld(_X,{const,W}, Bs) when is_integer(W) ->
     end;
 %% a float literal is a fixed point constant whose fraction width is
 %% not known until it meets an operand, see fix_op2/4
-bld(_X,{const,W}, Bs) when is_float(W) ->
+bld_(_X,{const,W}, Bs) when is_float(W) ->
     {{flo,W},Bs};
 %% float754 classification: a boolean, false for anything but a float
-bld(X,{p,F,[A]}, Bs) when F =:= <<"isnan">>; F =:= <<"isinf">> ->
+bld_(X,{p,F,[A]}, Bs) when F =:= <<"isnan">>; F =:= <<"isinf">> ->
     {Y,Bs1} = bld(A, Bs),
     {V,Bs2} = case Y of
 		  {T,_,_} when ?is_float(T) ->
@@ -897,7 +937,7 @@ bld(X,{p,F,[A]}, Bs) when F =:= <<"isnan">>; F =:= <<"isinf">> ->
     set(X, V, Bs2);
 %% sqrt(X): the meta function when the argument is a meta expression
 %% (sqrt(2) is a literal), else the float754 or fixed point root
-bld(X,{p,<<"sqrt">>,[A]}, Bs) ->
+bld_(X,{p,<<"sqrt">>,[A]}, Bs) ->
     try eval_meta(A, Bs) of
 	V when is_number(V), V >= 0 -> bld(X, {const,math:sqrt(V)}, Bs);
 	V when is_number(V) -> error({sqrt_negative, V});
@@ -909,7 +949,7 @@ bld(X,{p,<<"sqrt">>,[A]}, Bs) ->
 	    set(X, V1, Bs2)
     end;
 %% fma(A, B, C): a*b + c in float754 with one rounding
-bld(X,{p,<<"fma">>,[A,B,C]}, Bs) ->
+bld_(X,{p,<<"fma">>,[A,B,C]}, Bs) ->
     {Ya,Bs1} = bld(A, Bs),
     {Yb,Bs2} = bld(B, Bs1),
     {Yc,Bs3} = bld(C, Bs2),
@@ -928,18 +968,18 @@ bld(X,{p,<<"fma">>,[A,B,C]}, Bs) ->
 %% of its destination: X = wrap(E), or the other side of == (see the
 %% 'eq' clause of lop).  fits(E, T): the exact value of E is
 %% representable in T, the overflow that wrap would hide.
-bld(X,{p,<<"wrap">>,[A,T]}, Bs) ->
+bld_(X,{p,<<"wrap">>,[A,T]}, Bs) ->
     Type = type_arg(T, Bs),
     {Y,Bs1} = bld(A, Bs),
     {V,Bs2} = wrap_to(Type, Y, Bs1),
     set(X, V, Bs2);
-bld(X,{p,<<"wrap">>,[A]}, Bs) when is_tuple(X) ->
+bld_(X,{p,<<"wrap">>,[A]}, Bs) when is_tuple(X) ->
     bld(X,{p,<<"wrap">>,[A,{type_of,X}]}, Bs);
-bld(_X,{p,<<"wrap">>,[_A]}, _Bs) ->
+bld_(_X,{p,<<"wrap">>,[_A]}, _Bs) ->
     error({wrap_type_unknown,
 	   "wrap(E) needs a typed destination, X = wrap(E) or "
 	   "X == wrap(E); say the type otherwise, wrap(E, 32/unsigned)"});
-bld(X,{p,<<"fits">>,[A,T]}, Bs) ->
+bld_(X,{p,<<"fits">>,[A,T]}, Bs) ->
     Type = type_arg(T, Bs),
     {Y,Bs1} = bld(A, Bs),
     {V,Bs2} = fits_in(Type, Y, Bs1),
@@ -947,39 +987,39 @@ bld(X,{p,<<"fits">>,[A,T]}, Bs) ->
 %% cast(E, T): the same bits read as T, no logic at all, what memory
 %% does; E/unsigned, E/signed and E/float are cast(E, T) at the same
 %% width.  cast(E) takes the type of its destination like wrap(E).
-bld(X,{p,<<"cast">>,[A,T]}, Bs) ->
+bld_(X,{p,<<"cast">>,[A,T]}, Bs) ->
     Type = type_arg(T, Bs),
     {Y,Bs1} = bld(A, Bs),
     {V,Bs2} = cast_to(Type, Y, Bs1),
     set(X, V, Bs2);
 %% E/unsigned inside a function argument parses as a type whose size
 %% is E: as a value it is the cast
-bld(X,{type,PType,E}, Bs) ->
+bld_(X,{type,PType,E}, Bs) ->
     bld(X,{p,<<"cast">>,[E,{type,PType,same}]}, Bs);
-bld(X,{p,<<"cast">>,[A]}, Bs) when is_tuple(X) ->
+bld_(X,{p,<<"cast">>,[A]}, Bs) when is_tuple(X) ->
     bld(X,{p,<<"cast">>,[A,{type_of,X}]}, Bs);
-bld(_X,{p,<<"cast">>,[_A]}, _Bs) ->
+bld_(_X,{p,<<"cast">>,[_A]}, _Bs) ->
     error({cast_type_unknown,
 	   "cast(E) needs a typed destination, X = cast(E) or "
 	   "X == cast(E); say the type otherwise, cast(E, 32/float754)"});
-bld(X,{p,F,[A]}, Bs) when F =:= <<"floor">>; F =:= <<"ceil">>;
+bld_(X,{p,F,[A]}, Bs) when F =:= <<"floor">>; F =:= <<"ceil">>;
 			  F =:= <<"round">>; F =:= <<"trunc">> ->
     {Y,Bs1} = bld(A, Bs),
     {V,Bs2} = fix_to_int(binary_to_atom(F, latin1), Y, Bs1),
     set(X, V, Bs2);
 %% built in integer functions (fixme)
-bld(X,{p,<<"abs">>,[A]}, Bs) ->
+bld_(X,{p,<<"abs">>,[A]}, Bs) ->
     {Y,Bs1} = bld(A, Bs),
     operation1('abs',X,Y,Bs1);
-bld(X,{p,<<"min">>,[A,B]}, Bs) ->
+bld_(X,{p,<<"min">>,[A,B]}, Bs) ->
     {A1,Bs1} = bld(A, Bs),
     {B1,Bs2} = bld(B, Bs1),
     operation2('min',X,A1,B1,Bs2);
-bld(X,{p,<<"max">>,[A,B]}, Bs) ->
+bld_(X,{p,<<"max">>,[A,B]}, Bs) ->
     {A1,Bs1} = bld(A, Bs),
     {B1,Bs2} = bld(B, Bs1),
     operation2('max',X,A1,B1,Bs2);
-bld(_X, V={p,P,Args}, Bs) ->
+bld_(_X, V={p,P,Args}, Bs) ->
     Arity = length(Args),
     case varp:find_decl(P,Bs#bs.decls,icase(Bs)) of
 	error when P =:= <<"inf">>, Args =:= [] ->
@@ -1017,7 +1057,7 @@ bld(_X, V={p,P,Args}, Bs) ->
 	{ok,{PType,_Arity,Size}} ->
 	    var_vector(PType,V,Size,Bs)
     end;
-bld(_X,{PType0,SExpr0,PExpr},Bs) when ?is_vec_type(PType0) ->
+bld_(_X,{PType0,SExpr0,PExpr},Bs) when ?is_vec_type(PType0) ->
     SExpr = decl_width(PType0, SExpr0, Bs),
     PType = decl_type(PType0, SExpr, Bs),
     if is_atom(PExpr) ->
@@ -1040,9 +1080,9 @@ bld(_X,{PType0,SExpr0,PExpr},Bs) when ?is_vec_type(PType0) ->
 	    end
     end;
 %% an already built value, injected when a circuit body is instantiated
-bld(X,{value,V}, Bs) ->
+bld_(X,{value,V}, Bs) ->
     set(X, V, Bs);
-bld(_X,{expr,Expr}, Bs) ->
+bld_(_X,{expr,Expr}, Bs) ->
     W = eval_meta(Expr,Bs),
     if W >=0 ->
 	    N = varp_math:unsigned_size(W),
@@ -1051,15 +1091,15 @@ bld(_X,{expr,Expr}, Bs) ->
 	    N = varp_math:signed_size(W),
 	    const_vector(int,W,N,Bs)
     end;
-bld(X,{array,Fs}, Bs) ->
+bld_(X,{array,Fs}, Bs) ->
     %% an array used as a value is its elements as a vector
     bld(X,{vec,Fs}, Bs);
-bld(_X,{vec,Fs}, Bs) ->
+bld_(_X,{vec,Fs}, Bs) ->
     {Ys,Bs1} = bld_list(Fs, Bs),
     Ys1 = join_vector(Ys),
     {{bit,length(Ys1),[bit(Y)||Y <- Ys1]},Bs1};
 
-bld(X,{bitindex,A,I},Bs) ->
+bld_(X,{bitindex,A,I},Bs) ->
     I1 = eval_meta(I,Bs),
     case A of
 	{p,P,[]} when not is_map_key(P, Bs#bs.decls) ->
@@ -1092,7 +1132,7 @@ bld(X,{bitindex,A,I},Bs) ->
 	    end
     end;
 
-bld(_X,{bitrange,A,I,J,S},Bs) ->
+bld_(_X,{bitrange,A,I,J,S},Bs) ->
     I1 = eval_meta(I,Bs),
     J1 = eval_meta(J,Bs),
     S1 = eval_meta(S,Bs),
@@ -1104,58 +1144,58 @@ bld(_X,{bitrange,A,I,J,S},Bs) ->
     end;
 
 %% Fixme: implement shift for variable argument
-bld(X,{'shl',A,K},Bs) ->
+bld_(X,{'shl',A,K},Bs) ->
     {Y,Bs1} = bld(A,Bs),
     {Z,Bs2} = bld(K,Bs1),
     operation2('shl',X,Y,Z,Bs2);
-bld(X,{'rol',A,K},Bs) ->
+bld_(X,{'rol',A,K},Bs) ->
     {Y,Bs1} = bld(A,Bs),
     {Z,Bs2} = bld(K,Bs1),
     operation2('rol',X,Y,Z,Bs2);
-bld(X,{'shr',A,K},Bs) ->
+bld_(X,{'shr',A,K},Bs) ->
     {Y,Bs1} = bld(A,Bs),
     {Z,Bs2} = bld(K,Bs1),
     operation2('shr',X,Y,Z,Bs2);
-bld(X,{'ror',A,K},Bs) ->
+bld_(X,{'ror',A,K},Bs) ->
     {Y,Bs1} = bld(A,Bs),
     {Z,Bs2} = bld(K,Bs1),
     operation2('ror',X,Y,Z,Bs2);
 
-bld(_X,{cnf,{[],[],_Sections}},Bs) ->
+bld_(_X,{cnf,{[],[],_Sections}},Bs) ->
     bld(false, Bs);
-bld(_X,{cnf,{Vars,_Clauses,_Sections,Cs}},Bs) 
+bld_(_X,{cnf,{Vars,_Clauses,_Sections,Cs}},Bs) 
   when is_list(Cs) ->
     Bs1 = build_cnf(Cs,Vars,Bs),
     {{bool,?T}, Bs1};
 
-bld(_X,{snf,{[],[],_Sections}},Bs) ->
+bld_(_X,{snf,{[],[],_Sections}},Bs) ->
     bld(false, Bs);
-bld(_X,{snf,{_Vars,_Clauses,_Sections,Cs}},Bs) 
+bld_(_X,{snf,{_Vars,_Clauses,_Sections,Cs}},Bs) 
   when is_list(Cs) ->
     Bs1 = build_snf(Cs, Bs),
     {{bool,?T}, Bs1};
 
-bld(X,{subst,Rx,Py,F},Bs) ->
+bld_(X,{subst,Rx,Py,F},Bs) ->
     Bs1 = Bs#bs { subst = [{Rx,Py}|Bs#bs.subst]},
     bld(X,F,Bs1);
-bld(X,{subst,SList,F},Bs) ->
+bld_(X,{subst,SList,F},Bs) ->
     Bs1 = Bs#bs { subst = SList++Bs#bs.subst},
     bld(X,F,Bs1);
 
-bld(_X,{lop,':=',L,R}, Bs) ->
+bld_(_X,{lop,':=',L,R}, Bs) ->
     {Y,Bs1} = bld(R, Bs),
     operation1(':=',L,Y,Bs1);
-bld(_X,{lop,'=',L,R={p,F,[_]}}, Bs) when ?is_typed_by_target(F) ->
+bld_(_X,{lop,'=',L,R={p,F,[_]}}, Bs) when ?is_typed_by_target(F) ->
     %% X = wrap(E), X = cast(E): the destination gives the type
     {Lv,Bs1} = bld(L, Bs),
     bld(Lv, R, Bs1);
-bld(_X,{lop,'=',L,R}, Bs) ->
+bld_(_X,{lop,'=',L,R}, Bs) ->
     {Y,Bs1} = bld(R, Bs),
     operation1('=',L,Y,Bs1);
-bld(X,{lop,Op,A}, Bs) ->
+bld_(X,{lop,Op,A}, Bs) ->
     {Y,Bs1} = bld(A, Bs),
     operation1(Op, X, Y, Bs1);
-bld(X,{lop,Op,A,{p,F,[E]}}, Bs) when (Op =:= 'eq' orelse Op =:= 'neq'),
+bld_(X,{lop,Op,A,{p,F,[E]}}, Bs) when (Op =:= 'eq' orelse Op =:= 'neq'),
 				     ?is_typed_by_target(F) ->
     %% A == wrap(E), A == cast(E): the other side gives the type
     case A of
@@ -1166,15 +1206,15 @@ bld(X,{lop,Op,A,{p,F,[E]}}, Bs) when (Op =:= 'eq' orelse Op =:= 'neq'),
 	    {Z,Bs2} = bld({p,F,[E,{type_of,Y}]}, Bs1),
 	    operation2(Op,X,Y,Z,Bs2)
     end;
-bld(X,{lop,Op,A={p,F,[_]},B}, Bs) when (Op =:= 'eq' orelse Op =:= 'neq'),
+bld_(X,{lop,Op,A={p,F,[_]},B}, Bs) when (Op =:= 'eq' orelse Op =:= 'neq'),
 				      ?is_typed_by_target(F) ->
     bld(X,{lop,Op,B,A}, Bs);
-bld(X,_Bld={lop,Op,A,B}, Bs) ->
+bld_(X,_Bld={lop,Op,A,B}, Bs) ->
     ?dbg1("op = ~p\n", [_Bld]),
     {Y,Bs1} = bld(A, Bs),
     {Z,Bs2} = bld(B, Bs1),
     operation2(Op,X,Y,Z,Bs2);
-bld(X,_Bld={lop,ite,C,T,E}, Bs) ->
+bld_(X,_Bld={lop,ite,C,T,E}, Bs) ->
     ?dbg1("op = ~p\n", [_Bld]),
     %% a condition known when building picks its branch and the other
     %% is never built: that is what ends a recursive circuit,
@@ -1188,69 +1228,69 @@ bld(X,_Bld={lop,ite,C,T,E}, Bs) ->
 	    ite(X,Cf,Tf,Ef,Bs3)
     end;
 
-bld(X,{'ALL',Ys}, Bs) ->
+bld_(X,{'ALL',Ys}, Bs) ->
     {Ys1,Bs1} = bld_args(Ys,Bs),
     all(X,Ys1,Bs1);
-bld(X,{'ANY',Ys}, Bs) ->
+bld_(X,{'ANY',Ys}, Bs) ->
     {Ys1,Bs1} = bld_args(Ys,Bs),
     any(X,Ys1,Bs1);
-bld(X,{'NONE',Ys}, Bs) ->
+bld_(X,{'NONE',Ys}, Bs) ->
     {Ys1,Bs1} = bld_args(Ys,Bs),
     none(X,Ys1,Bs1);
-bld(X,{'ONE',Ys}, Bs) ->
+bld_(X,{'ONE',Ys}, Bs) ->
     {Ys1,Bs1} = bld_args(Ys,Bs),
     one(X,Ys1,Bs1);
-bld(X,{'SUM',Ys}, Bs) ->
+bld_(X,{'SUM',Ys}, Bs) ->
     {Ys1,Bs1} = bld_args(Ys,Bs),
     sum(X,Ys1,Bs1);
-bld(X,{'PROD',Ys}, Bs) ->
+bld_(X,{'PROD',Ys}, Bs) ->
     {Ys1,Bs1} = bld_args(Ys,Bs),
     prod(X,Ys1,Bs1);
-bld(X,{'PARITY',Ys}, Bs) ->
+bld_(X,{'PARITY',Ys}, Bs) ->
     {Ys1,Bs1} = bld_args(Ys,Bs),
     Y = varp_circuit:parity(Bs1#bs.vp,X,circuit_args(Ys1)),
     {{bool,Y},Bs1};
-bld(X,{'ODD',Ys}, Bs) ->
+bld_(X,{'ODD',Ys}, Bs) ->
     {Ys1,Bs1} = bld_args(Ys,Bs),
     Y = varp_circuit:parity(Bs1#bs.vp,X,circuit_args(Ys1)),
     {{bool,Y},Bs1};
-bld(X,{'EVEN',Ys}, Bs) ->
+bld_(X,{'EVEN',Ys}, Bs) ->
     {Ys1,Bs1} = bld_args(Ys,Bs),
     Y = varp_circuit:parity(Bs1#bs.vp,X,circuit_args(Ys1)),
     {{bool,lnot(Y)},Bs1};
 %% Quatifer version
-bld(X,{{'ALL',Qs}, F}, Bs) ->
+bld_(X,{{'ALL',Qs}, F}, Bs) ->
     {Ys,Bs1} = build_quant(F,Qs,Bs),
     all(X,Ys,Bs1);
-bld(X,{{'ANY',Qs},F}, Bs) ->
+bld_(X,{{'ANY',Qs},F}, Bs) ->
     {Ys,Bs1} = build_quant(F,Qs,Bs),
     any(X,Ys,Bs1);
-bld(X,{{'NONE',Qs},F}, Bs) ->
+bld_(X,{{'NONE',Qs},F}, Bs) ->
     {Ys,Bs1} = build_quant(F,Qs,Bs),
     none(X,Ys,Bs1);
-bld(X,{{'ONE',Qs},F}, Bs) ->
+bld_(X,{{'ONE',Qs},F}, Bs) ->
     {Ys,Bs1} = build_quant(F,Qs,Bs),
     eqk(1,X,Ys,Bs1);
 
-bld(X,{{'EQ',[X1|Qs]},F}, Bs) ->
+bld_(X,{{'EQ',[X1|Qs]},F}, Bs) ->
     K = eval_meta(X1,Bs),
     {Ys,Bs1} = build_quant(F,Qs,Bs),
     if is_integer(K),K >= 0 ->
 	    eqk(K,X,Ys, Bs1)
     end;
-bld(X,{{'NEQ',[X1|Qs]},F}, Bs) ->
+bld_(X,{{'NEQ',[X1|Qs]},F}, Bs) ->
     K = eval_meta(X1,Bs),
     {Ys,Bs1} = build_quant(F,Qs,Bs),
     if is_integer(K),K >= 0 ->
 	    neqk(K,X,Ys, Bs1)
     end;
-bld(X,{{'GT',[X1|Qs]},F}, Bs) ->
+bld_(X,{{'GT',[X1|Qs]},F}, Bs) ->
     K = eval_meta(X1,Bs),
     {Ys,Bs1} = build_quant(F,Qs,Bs),
     if is_integer(K),K >= 0 ->
 	    gtk(K,X,Ys,Bs1)
     end;
-bld(X,{{'GTE',[X1|Qs]},F}, Bs) ->
+bld_(X,{{'GTE',[X1|Qs]},F}, Bs) ->
     K = eval_meta(X1,Bs),
     {Ys,Bs1} = build_quant(F,Qs,Bs),
     if K =< 0 ->            %% at least none is always true
@@ -1258,7 +1298,7 @@ bld(X,{{'GTE',[X1|Qs]},F}, Bs) ->
        is_integer(K) ->
 	    gtk(K-1,X,Ys,Bs1)
     end;
-bld(X,{{'LT',[X1|Qs]},F}, Bs) ->
+bld_(X,{{'LT',[X1|Qs]},F}, Bs) ->
     K = eval_meta(X1,Bs),
     {Ys,Bs1} = build_quant(F,Qs,Bs),
     N = length(Ys),
@@ -1271,7 +1311,7 @@ bld(X,{{'LT',[X1|Qs]},F}, Bs) ->
        is_integer(K) ->
 	    gtk(N-K,X,lists:map(fun(Y) -> negate(Y) end, Ys), Bs1)
     end;
-bld(X,{{'LTE',[X1|Qs]},F}, Bs) ->
+bld_(X,{{'LTE',[X1|Qs]},F}, Bs) ->
     K = eval_meta(X1,Bs),
     {Ys,Bs1} = build_quant(F,Qs,Bs),
     N = length(Ys),
@@ -1284,25 +1324,25 @@ bld(X,{{'LTE',[X1|Qs]},F}, Bs) ->
        is_integer(K) ->
 	    gtk(N-K-1,X,lists:map(fun(Y) -> negate(Y) end, Ys), Bs1)
     end;
-bld(X,{{'SUM',Qs}, F}, Bs) ->
+bld_(X,{{'SUM',Qs}, F}, Bs) ->
     {Xs,Bs1} = build_iquant(F,Qs,Bs),
     sum(X,Xs,Bs1);
-bld(X,{{'PROD',Qs}, F}, Bs) ->
+bld_(X,{{'PROD',Qs}, F}, Bs) ->
     {Xs,Bs1} = build_iquant(F,Qs,Bs),
     prod(X,Xs,Bs1);
-bld(X,{{'PARITY',Qs}, F}, Bs) ->
+bld_(X,{{'PARITY',Qs}, F}, Bs) ->
     {Xs,Bs1} = build_quant(F,Qs,Bs),
     Y = varp_circuit:parity(Bs1#bs.vp,X,circuit_args(Xs)),
     {{bool,Y},Bs1};
-bld(X,{{'ODD',Qs}, F}, Bs) ->
+bld_(X,{{'ODD',Qs}, F}, Bs) ->
     {Xs,Bs1} = build_quant(F,Qs,Bs),
     Y = varp_circuit:odd(Bs1#bs.vp,X,circuit_args(Xs)),
     {{bool,Y},Bs1};
-bld(X,{{'EVEN',Qs}, F}, Bs) ->
+bld_(X,{{'EVEN',Qs}, F}, Bs) ->
     {Xs,Bs1} = build_quant(F,Qs,Bs),
     Y = varp_circuit:even(Bs1#bs.vp,X,circuit_args(Xs)),
     {{bool,Y},Bs1};
-bld(X,{cop, Name, Args}, Bs) ->
+bld_(X,{cop, Name, Args}, Bs) ->
     {Value,Bs1} = call_circuit(Name, Args, Bs),
     set(X, Value, Bs1).
 
