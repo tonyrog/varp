@@ -466,3 +466,63 @@ minmax4(Op, Tx, Ty, Tz) ->
     varp_circuit:bt_match(
       Vp, [[{?sym(x),mval(X,erlang:Op(A,B))},
 	    {?sym(y),mval(Y,A)},{?sym(z),mval(Z,B)}] || A <- Ys, B <- Zs]).
+
+%% the column tree of varp_circuit against the adders, exhaustively
+column_sum_test_() ->
+    {timeout, 300,
+     [{"x + y", ?_assert(test_column_uu(3, [{1,y},{1,z}], 0, fun(Y,Z) -> Y+Z end))},
+      {"3x + 2y + 5", ?_assert(test_column_uu(3, [{3,y},{2,z}], 5, fun(Y,Z) -> 3*Y+2*Z+5 end))},
+      {"7x + 9", ?_assert(test_column_uu(3, [{7,y}], 9, fun(Y,_Z) -> 7*Y+9 end))},
+      {"x + y + z", ?_assert(test_column_uuu(2))},
+      {"a+b+c+d is smaller as one tree", ?_assert(test_column_size(8))}]}.
+
+%% the terms over the bits of y and z: {W, y} is W times every bit
+column_terms(Terms, Vectors) ->
+    lists:append(
+      [[{W bsl I, L} || {I, L} <- lists:zip(lists:seq(0, length(Ls)-1), Ls)]
+       || {W, V} <- Terms, {_, _, Ls} <- [maps:get(V, Vectors)]]).
+
+test_column_uu(N, Terms, Const, Eval) ->
+    Vp = varp_nif:new(#{}),
+    Y = varp_arith:uvar(Vp, N),
+    Z = varp_arith:uvar(Vp, N),
+    add_symbol(Vp, Y, ?name(y)),
+    add_symbol(Vp, Z, ?name(z)),
+    Bits = varp_circuit:weighted_sum(Vp, column_terms(Terms, #{y => Y, z => Z}), Const),
+    add_symbol(Vp, {uint, length(Bits), Bits}, ?name(x)),
+    varp_circuit:bt_match(Vp, eval_uu(Eval, N)).
+
+test_column_uuu(N) ->
+    Vp = varp_nif:new(#{}),
+    Vs = [varp_arith:uvar(Vp, N) || _ <- [1,2,3]],
+    [add_symbol(Vp, V, Nm) || {V, Nm} <- lists:zip(Vs, [?name(a), ?name(b), ?name(c)])],
+    Terms = lists:append([[{1 bsl I, L} || {I, L} <- lists:zip(lists:seq(0, N-1), Ls)]
+			  || {_, _, Ls} <- Vs]),
+    Bits = varp_circuit:weighted_sum(Vp, Terms),
+    add_symbol(Vp, {uint, length(Bits), Bits}, ?name(x)),
+    U = lists:seq(0, (1 bsl N) - 1),
+    Expected = [[{?sym(a),A},{?sym(b),B},{?sym(c),C},{?sym(x),A+B+C}]
+		|| A <- U, B <- U, C <- U],
+    varp_circuit:bt_match(Vp, Expected).
+
+%% four 8 bit vectors: one tree takes fewer variables than three adders
+test_column_size(N) ->
+    Tree = fun() ->
+		   Vp = varp_nif:new(#{}),
+		   Vs = [varp_arith:uvar(Vp, N) || _ <- [1,2,3,4]],
+		   Terms = lists:append([[{1 bsl I, L} || {I, L} <- lists:zip(lists:seq(0, N-1), Ls)]
+					 || {_, _, Ls} <- Vs]),
+		   _ = varp_circuit:weighted_sum(Vp, Terms),
+		   varp:get_number_of_variables(Vp)
+	   end,
+    Chain = fun() ->
+		    Vp = varp_nif:new(#{}),
+		    [A, B, C, D] = [varp_arith:uvar(Vp, N) || _ <- [1,2,3,4]],
+		    S1 = varp_arith:add(Vp, A, B),
+		    S2 = varp_arith:add(Vp, S1, C),
+		    _ = varp_arith:add(Vp, S2, D),
+		    varp:get_number_of_variables(Vp)
+	    end,
+    T = Tree(), Ch = Chain(),
+    io:format(user, "column tree ~w variables, adder chain ~w~n", [T, Ch]),
+    T =< Ch.

@@ -318,4 +318,12 @@ pb_print_test() ->
     [L3] = Lines(D ++ "Y == wrap(X + 0.25, 32/fixpoint)"),
     ?assert(string:find(L3, "<-> Y = (X + 16384) mod 4294967296") =/= nomatch),
     [L4] = Lines(D ++ "Y > X"),
-    ?assert(string:find(L4, "<-> -X + Y >= 1") =/= nomatch).
+    ?assert(string:find(L4, "<-> -X + Y >= 1") =/= nomatch),
+    %% a scaling by a constant that is not a power of two: the product
+    %% is linear, the shift down is an atom with a definition
+    [D5, L5] = Lines(D ++ "Y == X * 0.1"),
+    ?assert(string:find(D5, ":= (6554*X) >> 16") =/= nomatch),
+    ?assert(string:find(L5, "+ Y = 0") =/= nomatch),
+    [D6] = Lines("declare X:32/fixpoint, I:16/signed; I == floor(X)"),
+    ?assert(string:find(D6, "X[16..31] := (X) >> 16") =/= nomatch orelse
+	    string:find(D6, "I - X[16..31] = 0") =/= nomatch).

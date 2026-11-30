@@ -110,7 +110,10 @@ new(OptMap) when is_map(OptMap) ->
     NewOpts = #{ qtype      => maps:get(qtype,OptMap),
 		 xref       => maps:get(xref,OptMap),
 		 hash       => maps:get(hash,OptMap),
-		 init_phase => maps:get(phase,OptMap),
+		 init_phase => case maps:get(phase,OptMap) of
+				   auto -> true;   %% bmc resolves auto to false
+				   Phase -> Phase
+			       end,
 		 use_phase  => maps:get(use_phase,OptMap),
 		 seed       => maps:get(seed,OptMap),
 		 decay      => float(maps:get(bump_decay,OptMap,0.95)),
@@ -2945,7 +2948,7 @@ to_raw({{fix,F},N,Xs}, F, Bs) ->
 to_raw({{fix,F0},N,Xs}, F, Bs) when F0 < F ->
     {shift_up({int,N,Xs}, F-F0), Bs};
 to_raw({{fix,F0},N,Xs}, F, Bs) ->   %% F0 > F: precision goes
-    {shift_down({int,N,Xs}, F0-F), Bs};
+    shift_down({int,N,Xs}, F0-F, Bs);
 to_raw({flo,V}, _F, _Bs) when is_atom(V) ->   %% inf, '-inf'
     error({fixpoint_infinity, V});
 to_raw({flo,V}, F, Bs) ->
@@ -2977,6 +2980,11 @@ shift_down(V, K) ->
 	{int,_N,Xs} ->
 	    {int,1,[lists:last(Xs)]}   %% nothing but the sign is left
     end.
+
+%% the same, noted for --pb print: the result is an atom defined as V >> K
+shift_down(V, K, Bs) ->
+    R = shift_down(V, K),
+    {R, varp_linear:note_shift(R, V, K, Bs)}.
 
 %% an integer result as a fixed point value; a folded constant comes
 %% back unsigned, so it gets its zero sign bit first
@@ -3072,7 +3080,8 @@ fix_op2_('mul', A, B, Bs) ->
 	    {fix_result(F, P), Bs3};
 	false ->
 	    {P, Bs3} = operation2('mul', Ar, Br, Bs2),
-	    {fix_result(F, shift_down(P, F)), Bs3}
+	    {S, Bs4} = shift_down(P, F, Bs3),
+	    {fix_result(F, S), Bs4}
     end;
 fix_op2_('div', A, B, Bs) ->
     F = fix_common(A, B, Bs),
@@ -3170,21 +3179,21 @@ fix_to_int(Fun, {{fix,F},N,Xs}, Bs) ->
     Raw = {int,N,Xs},
     case Fun of
 	floor ->
-	    {shift_down(Raw, F), Bs};
+	    shift_down(Raw, F, Bs);
 	ceil ->
 	    {S, Bs1} = operation2('add', Raw, const_vector(uint, (1 bsl F)-1, F), Bs),
-	    {shift_down(S, F), Bs1};
+	    shift_down(S, F, Bs1);
 	round when F > 0 ->
 	    {S, Bs1} = operation2('add', Raw, const_vector(uint, 1 bsl (F-1), F), Bs),
-	    {shift_down(S, F), Bs1};
+	    shift_down(S, F, Bs1);
 	round ->
 	    {Raw, Bs};
 	trunc ->
 	    %% floor, plus one when negative with a fraction
-	    Fl = shift_down(Raw, F),
+	    {Fl, Bs0} = shift_down(Raw, F, Bs),
 	    K = min(F, N),
 	    Low = {uint,K,lists:sublist(Xs, K)},
-	    {NZ, Bs1} = operation2('neq', Low, {uint,1,[false]}, Bs),
+	    {NZ, Bs1} = operation2('neq', Low, {uint,1,[false]}, Bs0),
 	    {{bool,Adj}, Bs2} = operation2('and', {bool,lists:last(Xs)}, NZ, Bs1),
 	    operation2('add', Fl, {uint,1,[Adj]}, Bs2)
     end;
@@ -4365,7 +4374,8 @@ ite_(X,Cond,T,E, Bs) when ?is_vec_type(element(1,T));
     Cnv = {uint,N,lists:duplicate(N,neg_lit(C))},
     {A1,Bs1} = operation2('band',Cv,T,Bs),
     {A2,Bs2} = operation2('band',Cnv,E,Bs1),
-    operation2('bor',X,A1,A2,Bs2);
+    {R,Bs3} = operation2('bor',X,A1,A2,Bs2),
+    {R, varp_linear:note_ite(C, R, T, E, Bs3)};
 %% (Cond & false) | (~Cond & E) == ~Cond & E
 ite_(X,Cond,{bool,?F},E, Bs) -> operation2('and',X,negate(Cond),E,Bs);
 %% (Cond & T) | (~Cond & false) == Cond & T

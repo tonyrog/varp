@@ -197,9 +197,12 @@ global_options() ->
       },
      #{ long => "phase",
 	key => phase,
-	spec => {enum,[?BOOL,{"undefined",undefined},{"u",undefined}]},
-	default => true,
-	description => "Inital phase selection."
+	spec => {enum,[?BOOL,{"undefined",undefined},{"u",undefined},
+		       {"auto",auto}]},
+	default => auto,
+	description => "Initial phase selection: the value a free variable "
+	    "is tried with first. auto is true, and false under bmc, where "
+	    "a system model is mostly zeros."
       },
      #{ long => "use-phase",
 	key => use_phase,
@@ -2175,7 +2178,31 @@ read_timer(TRef) when is_reference(TRef) ->
 
 %% This is the negation of the decision variables blocking the
 %% current model.
+%% The clause that rules the model just found out, for the next one.
+%% It is over the atoms (the variables of the formula) with a value,
+%% not over the decisions: a decision on an internal variable that
+%% the model does not determine (a gate in a branch nobody takes)
+%% would otherwise come back toggled as the same model again.  With
+%% --phase false on die_hard_system at k=7 that gave 300 models of
+%% which 2 were distinct, and a count that never ended.
 block_clause(Bs) ->
+    Vp = Bs#bs.vp,
+    N = get_number_of_variables(Vp),
+    case [-L || I <- lists:seq(1, N), varp_nif:isatom(Vp, I),
+		L <- [atom_literal(Vp, I)], is_integer(L)] of
+	[] -> block_decisions(Bs);
+	Clause -> Clause
+    end.
+
+%% the literal of atom I that is true in the model, or none
+atom_literal(Vp, I) ->
+    case varp_nif:value(Vp, I) of
+	true -> I;
+	false -> -I;
+	_ -> undefined
+    end.
+
+block_decisions(Bs) ->
     Level = varp_nif:level(Bs#bs.vp),
     block_clause_(Bs, Level, []).
 

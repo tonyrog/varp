@@ -26,7 +26,7 @@
 -module(varp_linear).
 
 -export([enabled/1]).
--export([note1/4, note2/5, note_wrap/3]).
+-export([note1/4, note2/5, note_wrap/3, note_ite/5, note_shift/4]).
 -export([of_value/2, from_bits/2, add/2, sub/2, neg/1, scale/2]).
 -export([constraint/3, normalize/1, bounds/1, format/3]).
 
@@ -82,8 +82,8 @@ note2(Op, X, A, B, {R, Bs}) ->
 note2_(_Op, X, A, B, R, Bs) when ?is_special(A); ?is_special(B); ?is_special(X) ->
     {R, Bs};
 note2_(Op, X, A, B, R, Bs) ->
-    La = of_value(A, Bs),
-    Lb = of_value(B, Bs),
+    La = atomize(Op, A, of_value(A, Bs), Bs),
+    Lb = atomize(Op, B, of_value(B, Bs), Bs),
     case linear_op(Op, La, Lb, A, B) of
 	false when Op =:= 'lt'; Op =:= 'lte'; Op =:= 'gt'; Op =:= 'gte';
 		   Op =:= 'eq'; Op =:= 'neq'; Op =:= '=' ->
@@ -91,6 +91,10 @@ note2_(Op, X, A, B, R, Bs) ->
 		{bool, Rl} -> emit(Op, Rl, La, Lb, R, Bs);
 		_ -> {R, Bs}
 	    end;
+	false when Op =:= 'mul'; Op =:= 'div'; Op =:= 'rem';
+		   Op =:= 'min'; Op =:= 'max' ->
+	    %% not linear: the result is an atom, say what defines it
+	    define(R, nonlinear(Op, La, Lb, Bs), Bs);
 	false ->
 	    {R, Bs};
 	L when X =:= undefined ->
@@ -98,6 +102,17 @@ note2_(Op, X, A, B, R, Bs) ->
 	L ->
 	    emit('=', fact, of_value(X, Bs), L, R, Bs)
     end.
+
+%% a wrapped value (E mod 2^n) inside further arithmetic is an atom:
+%% its definition is printed and its own bits go into the sum.  In a
+%% comparison it stays, and prints inline as Y = (E) mod 2^n.
+atomize(Op, V, L=#lin{ mod = M }, Bs)
+  when M =/= undefined, (Op =:= 'add' orelse Op =:= 'sub' orelse
+			 Op =:= 'mul' orelse Op =:= 'shl') ->
+    define(V, expr(L, Bs), Bs),
+    trivial(key(V));
+atomize(_Op, _V, L, _Bs) ->
+    L.
 
 linear_op(_Op, false, _Lb, _A, _B) -> false;
 linear_op(_Op, _La, false, _A, _B) -> false;
@@ -115,6 +130,71 @@ linear_op('shl', La, Lb, _A, _B) ->
 	_ -> false
     end;
 linear_op(_Op, _La, _Lb, _A, _B) -> false.
+
+nonlinear(Op, La, Lb, Bs) when Op =:= 'min'; Op =:= 'max' ->
+    [atom_to_list(Op), "(", expr(La, Bs), ", ", expr(Lb, Bs), ")"];
+nonlinear(Op, La, Lb, Bs) ->
+    Sym = case Op of 'mul' -> " * "; 'div' -> " / "; 'rem' -> " % " end,
+    case {Op, constant(Lb)} of
+	{'div', K} when is_integer(K), K > 0 ->
+	    ["(", expr(La, Bs), ") / ", integer_to_list(K),
+	     "   [", expr(La, Bs), " = ", integer_to_list(K), "*q + r, 0 <= r < ",
+	     integer_to_list(K), "]"];
+	{'rem', K} when is_integer(K), K > 0 ->
+	    ["(", expr(La, Bs), ") % ", integer_to_list(K),
+	     "   [", expr(La, Bs), " = ", integer_to_list(K), "*q + r, 0 <= r < ",
+	     integer_to_list(K), "]"];
+	_ ->
+	    ["(", expr(La, Bs), ")", Sym, "(", expr(Lb, Bs), ")"]
+    end.
+
+%% a mux over vectors: the result R is T under C and E under not C,
+%% two guarded rules
+note_ite(C, R, T, E, Bs) ->
+    case enabled(Bs) andalso of_value(R, Bs) =/= false andalso
+	of_value(T, Bs) =/= false andalso of_value(E, Bs) =/= false of
+	false -> ok;
+	true ->
+	    Lr = of_value(R, Bs),
+	    guarded(C, Lr, of_value(T, Bs), Bs),
+	    guarded(-C, Lr, of_value(E, Bs), Bs)
+    end,
+    Bs.
+
+%% G -> R = V as the normalised rule; a wrapped V prints as (V) mod M
+guarded(G, Lr, Lv=#lin{ mod = undefined }, Bs) ->
+    io:format("pb: ~s -> ~s\n", [literal(G, Bs), format(constraint('=', Lr, Lv), fact, Bs)]);
+guarded(G, Lr, Lv, Bs) ->
+    io:format("pb: ~s -> ~s\n", [literal(G, Bs), format_mod(Lr, Lv, Lv#lin.mod, fact, Bs)]).
+
+%% R is V shifted down K bits (floor of V / 2^K): an atom, defined
+note_shift(R, V, K, Bs) ->
+    case enabled(Bs) andalso of_value(V, Bs) of
+	false -> Bs;
+	L ->
+	    case constant(of_value(R, Bs)) of
+		false ->
+		    element(2, define(R, ["(", expr(L, Bs), ") >> ", integer_to_list(K)], Bs));
+		_ -> Bs
+	    end
+    end.
+
+%% the definition of an atom: its own bits on the left.  A result
+%% that is a slice of named vectors (X[2..31] is X >> 2) needs none.
+define(R, Text, Bs) ->
+    case trivial(key(R)) of
+	false -> ok;
+	Lr ->
+	    case constant(Lr) =:= false andalso anonymous(Lr, Bs) of
+		true -> io:format("pb: ~s := ~s\n", [expr(Lr, Bs), Text]);
+		false -> ok
+	    end
+    end,
+    {R, Bs}.
+
+anonymous(#lin{ terms = Ts }, Bs) ->
+    lists:any(fun(V) -> varp_nif:get_symbol(Bs#bs.vp, V) =:= [] end,
+	      maps:keys(Ts)).
 
 %% wrap(E, T): the result V is E modulo 2^N when E has a form
 note_wrap(V, E, Bs) ->
@@ -288,7 +368,12 @@ emit(_Op, _Reif, _La, false, R, Bs) -> {R, Bs};
 emit(Op, Reif, La, Lb, R, Bs) ->
     Line = case {Op, La#lin.mod, Lb#lin.mod} of
 	       {_, undefined, undefined} ->
-		   format(constraint(Op, La, Lb), Reif, Bs);
+		   case {Reif, constraint(Op, La, Lb)} of
+		       %% a comparison of constants folded at build time,
+		       %% isnan(0.1): nothing a backend would get
+		       {B, C} when is_boolean(B), is_boolean(C) -> false;
+		       {_, C} -> format(C, Reif, Bs)
+		   end;
 	       {E, undefined, M} when E =:= '='; E =:= 'eq' ->
 		   format_mod(La, Lb, M, Reif, Bs);
 	       {E, M, undefined} when E =:= '='; E =:= 'eq' ->
@@ -354,6 +439,10 @@ literal(L, Bs) ->
 	_ -> [$v|integer_to_list(L)]
     end.
 
+%% a form as text, with its modulus when it has one
+expr(L=#lin{ mod = undefined }, Bs) -> sum(L, Bs);
+expr(L=#lin{ mod = M }, Bs) -> ["(", sum(L, Bs), ") mod ", integer_to_list(M)].
+
 %% the sum as text: terms grouped by symbol, a whole vector with the
 %% weights 2^i as its name, a run of anonymous variables with those
 %% weights as v12..v43, anything else bit by bit
@@ -404,8 +493,10 @@ item({{sym,Name,Args,Type,Len}, Bits}) ->
     end;
 item({anon, Bits}) ->
     [case Run of
-	 {A, V, V} -> {A, [$v|integer_to_list(V)]};
-	 {A, V1, V2} -> {A, ["v", integer_to_list(V1), "..v", integer_to_list(V2)]}
+	 {A, V, V, _S} -> {A, [$v|integer_to_list(V)]};
+	 {A, V1, V2, 1} -> {A, ["v", integer_to_list(V1), "..v", integer_to_list(V2)]};
+	 {A, V1, V2, S} -> {A, ["v", integer_to_list(V1), "..v", integer_to_list(V2),
+				":", integer_to_list(S)]}
      end || Run <- runs(Bits)].
 
 %% one item per bit
@@ -440,12 +531,17 @@ contiguous([{Pos, _, _}|Bits], Pos) -> contiguous(Bits, Pos+1);
 contiguous([], _) -> true;
 contiguous(_, _) -> false.
 
-%% anonymous variables: consecutive ids with weights A*2^i
-runs([{_, V, A}|Bits]) -> runs(Bits, V, A, V, 1, []).
+%% anonymous variables: ids V0, V0+S, V0+2S .. with weights A*2^i
+%% (a mux or a signed quotient allocates its bits with a stride)
+runs([{_, V, A}|Bits]) -> runs(Bits, V, A, V, 1, undefined, []).
 
-runs([{_, V, W}|Bits], V0, A, Last, I, Acc) when V =:= Last+1, W =:= A bsl I ->
-    runs(Bits, V0, A, V, I+1, Acc);
-runs([{_, V, W}|Bits], V0, A, Last, _I, Acc) ->
-    runs(Bits, V, W, V, 1, [{A, V0, Last}|Acc]);
-runs([], V0, A, Last, _I, Acc) ->
-    lists:reverse([{A, V0, Last}|Acc]).
+runs([{_, V, W}|Bits], V0, A, Last, I, S, Acc)
+  when W =:= A bsl I, V > Last, (S =:= undefined orelse V =:= Last + S) ->
+    runs(Bits, V0, A, V, I+1, V - Last, Acc);
+runs([{_, V, W}|Bits], V0, A, Last, _I, S, Acc) ->
+    runs(Bits, V, W, V, 1, undefined, [{A, V0, Last, stride(S)}|Acc]);
+runs([], V0, A, Last, _I, S, Acc) ->
+    lists:reverse([{A, V0, Last, stride(S)}|Acc]).
+
+stride(undefined) -> 1;
+stride(S) -> S.

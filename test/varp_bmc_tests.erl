@@ -483,3 +483,22 @@ pb_print_test_() ->
 	     Has("<-> N(2) = 2"),
 	     ?assertNotEqual(nomatch, string:find(Out, "% 1"))
      end}.
+
+%% --phase auto is false under bmc (a system model is mostly zeros),
+%% true for a plain formula, and an explicit value is kept
+phase_default_test() ->
+    Text = "system ph {\n"
+	   "    state N:3;\n"
+	   "    init N == 0;\n"
+	   "    next next(N) == N + 1;\n"
+	   "    reach N == 2;\n"
+	   "}\n",
+    Phase = fun(T, Do, Opts) ->
+		    {_, _, Bs} = varp_tc:run(T, Do, Opts),
+		    varp_nif:getopt(Bs#bs.vp, init_phase)
+	    end,
+    ?assertEqual(false, Phase(Text, [{bmc,[{k_max,3}]}], #{})),
+    ?assertEqual(true, Phase(Text, [{bmc,[{k_max,3}]}], #{phase => true})),
+    Plain = "declare X:3; X == 1",
+    ?assertEqual(true, Phase(Plain, [{satisfy,[]}], #{})),
+    ?assertEqual(false, Phase(Plain, [{satisfy,[]}], #{phase => false})).

@@ -784,9 +784,21 @@ pb_print_test() ->
     Has("declare X:8, Y:8, D:8; Y != X + D", "<-> -D - X + Y != 0"),
     %% a statement is a fact, no reification literal
     ?assertEqual(["pb: -X - Y + Z = 0"], pb_lines("declare X:8, Y:8, Z:8; Z = X + Y;")),
-    %% a product is an atom: its bits, and one line per comparison
-    [L] = pb_lines("declare X:8, Y:8; Y == X * X"),
+    %% a product is an atom: its bits, defined by a := line, then the rule
+    [D, L] = pb_lines("declare X:8, Y:8; Y == X * X"),
+    ?assert(string:find(D, ":= (X) * (X)") =/= nomatch),
     ?assert(string:find(L, "+ Y = 0") =/= nomatch),
+    %% a division by a constant says what pins the quotient
+    [D2, _] = pb_lines("declare X:8, Y:8; Y == X / 3"),
+    ?assert(string:find(D2, ":= (X) / 3   [X = 3*q + r, 0 <= r < 3]") =/= nomatch),
+    %% a mux is two guarded rules
+    [G1, G2, _] = pb_lines("declare X:8, Y:8, C; Y == (C ? X + 1 : X)"),
+    ?assert(string:find(G1, "pb: C -> ") =/= nomatch),
+    ?assert(string:find(G1, " - X = 1") =/= nomatch),
+    ?assert(string:find(G2, "pb: !C -> ") =/= nomatch),
+    ?assert(string:find(G2, " - X = 0") =/= nomatch),
+    [D3, _] = pb_lines("declare X:8, Y:8, Z:8; Z == max(X, Y)"),
+    ?assert(string:find(D3, ":= max(X, Y)") =/= nomatch),
     %% nothing printed without the flag
     Out = varp_tc:capture(fun() -> varp_tc:run("declare X:8, Y:8; X < Y", [{satisfy,[]}]) end),
     ?assertEqual(nomatch, string:find(lists:flatten(Out), "pb:")).

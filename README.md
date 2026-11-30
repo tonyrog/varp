@@ -268,8 +268,12 @@ without changing what is built: every linear comparison prints the rule
 it would be, `pb: v66 <-> -X + Y - Z = 0` for `Y == X + Z`, with the
 reifying literal on the left (a statement `Z = X + Y;` is a fact and
 has none), `wrap` as `Y = (2*X) mod 256`, a slice as `X[2..7]`, a
-non-linear value (a product, a divider, a mux) by its bits `v17..v23`.
-Fixed point rules are in raw units.  The rule is normalised: moved to
+non-linear value (a product, a divider, a mux) by its bits `v17..v23`
+(`v10..v40:3` when the bits are three ids apart), with a line that
+defines it: `v17..v23 := (X) / 3   [X = 3*q + r, 0 <= r < 3]`, `:= (X) *
+(Z)`, `:= (6554*X) >> 16` for a fixed point scaling, and a mux as two
+guarded rules `C -> m = X + 1`, `!C -> m = X`.  Fixed point rules are
+in raw units.  The rule is normalised: moved to
 one side, divided by the gcd (`2*X >= 3` is `X >= 2`), decided by the
 bounds of its variables when it can be (`X + Y >= 0` over unsigned is
 `true`).  `--pb guard` also prints the reification as the guarded rules a
@@ -370,7 +374,8 @@ details.  The built in encoders stay the reference: `--carry`,
 The locals of a circuit instance (`op_add#3.C`) are not in the symbol
 table and a model does not list them; `--locals true` keeps them all,
 `declare t:4 /visible;` in a body keeps one.
-    --phase true|false|undefined        initial phase             (true)
+    --phase true|false|undefined|auto   initial phase: auto is true, and
+                                        false under bmc           (auto)
     --bump-decay <f>           VSIDS activity decay per conflict; 0 keeps
                                the old order-list bump             (0.95)
     --use-phase <bool>                  phase saving              (false)
@@ -479,6 +484,7 @@ prints a counterexample as a trace, one row per step:
                 --saturate-friend <N>, --saturate-random <N>   wider vectors
                 --saturate-laps <N>        laps per step, 0 = fixpoint   (1)
                 --saturate-timeout <s>     probing time per step  (infinity)
+                --saturate-subst <bool>    merge equal literals found    (true)
                 --keep-learned auto|<bool> keep learned clauses between bounds
                 --reset-order auto|<bool>  restore the variable order per bound
                                            (auto: keep and no reset with --bump-decay)

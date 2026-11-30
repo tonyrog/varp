@@ -54,6 +54,7 @@
 -export([set/3]).
 -export([half_adder/3, half_adder/4, half_adder/5]).
 -export([full_adder/3, full_adder/4, full_adder/5, full_adder/6]).
+-export([column_sum/2, column_sum/3, weighted_sum/2, weighted_sum/3]).
 
 -export([clause/2, clause/3]).
 
@@ -753,6 +754,96 @@ full_adder(Vp, X, Y, Z, Ci, Co) ->
     Co1 = or_gate(Vp,Co,A1,A2),
     {S2, Co1}.
 
+
+%% ------------------------------------------------------------------
+%% Column tree: a weighted sum of literals as a bit vector.
+%%
+%%   weighted_sum(Vp, [{Weight, Lit}], Const) -> Bits
+%%   column_sum(Vp, Columns, Const) -> Bits
+%%
+%% A term with weight w goes into the columns of the set bits of w
+%% (3*x is x in column 0 and in column 1), Columns is a list of
+%% literal lists LSB first.  Every column is reduced with full and
+%% half adders to one bit, the carries go to the next column, so the
+%% result is the exact unsigned sum, as wide as it needs to be.  This
+%% is the adder encoding of a pseudo-Boolean sum: one tree for
+%% X + 3*Z - W instead of an adder per operator, with the constants
+%% (Const and the true literals) folded as binary digits.  The
+%% weights must be positive; a negative coefficient is a*~x - a and
+%% the caller moves the -a to the other side.
+%% ------------------------------------------------------------------
+weighted_sum(Vp, Terms) ->
+    weighted_sum(Vp, Terms, 0).
+
+weighted_sum(Vp, Terms, Const) when is_integer(Const), Const >= 0 ->
+    column_sum(Vp, weighted_columns(Terms, []), Const).
+
+%% the columns of the terms: column i holds the literals whose
+%% weight has bit i set
+weighted_columns([], Columns) ->
+    lists:reverse(Columns);
+weighted_columns(Terms, Columns) ->
+    Here = [L || {W, L} <- Terms, W band 1 =:= 1],
+    Rest = [{W bsr 1, L} || {W, L} <- Terms, W bsr 1 > 0],
+    weighted_columns(Rest, [Here|Columns]).
+
+column_sum(Vp, Columns) ->
+    column_sum(Vp, Columns, 0).
+
+column_sum(Vp, Columns, Const) when is_integer(Const), Const >= 0 ->
+    column_sum_(Vp, Columns, Const, []).
+
+%% Const is what is still to be added from this column up; the
+%% trues of a column are counted into it, so the adders see
+%% literals only (a true in a full adder would just cost gates that
+%% fold).  Carries are literals prepended to the next column.
+column_sum_(_Vp, [], 0, Acc) ->
+    lists:reverse(Acc);
+column_sum_(Vp, [], Const, Acc) ->
+    column_sum_(Vp, [[]], Const, Acc);
+column_sum_(Vp, [Col|Cols], Const, Acc) ->
+    {Lits, Ones} = lists:partition(fun(L) -> not is_boolean(L) end,
+				   [L || L <- Col, L =/= false]),
+    K = Const + length(Ones),
+    {Bit, Carries} = reduce_column(Vp, Lits, K band 1, []),
+    Cols1 = case Cols of
+		[Next|More] -> [Carries ++ Next|More];
+		[] when Carries =:= [] -> [];
+		[] -> [Carries]
+	    end,
+    column_sum_(Vp, Cols1, K bsr 1, [Bit|Acc]).
+
+%% reduce the literals of a column to one bit; One is the constant
+%% bit of the column (0 or 1), carried into the sums as a literal
+%% when something is left to add it to
+reduce_column(Vp, [A, B, C|Lits], One, Carries) ->
+    {S, Co} = fa(Vp, A, B, C),
+    reduce_column(Vp, Lits ++ [S], One, [Co|Carries]);
+reduce_column(Vp, [A, B], 1, Carries) ->
+    {S, Co} = fa(Vp, A, B, true),
+    {S, [Co|Carries]};
+reduce_column(Vp, [A, B], 0, Carries) ->
+    {S, Co} = ha(Vp, A, B),
+    {S, [Co|Carries]};
+reduce_column(_Vp, [A], 1, Carries) ->
+    {inv(A), [A|Carries]};
+reduce_column(_Vp, [A], 0, Carries) ->
+    {A, Carries};
+reduce_column(_Vp, [], 1, Carries) ->
+    {true, Carries};
+reduce_column(_Vp, [], 0, Carries) ->
+    {false, Carries}.
+
+%% full and half adders out of the folding gates (a pre-allocated
+%% result variable would tie a constant with clauses instead)
+fa(Vp, A, B, C) ->
+    S1 = xor_gate(Vp, A, B),
+    S = xor_gate(Vp, S1, C),
+    Co = or_gate(Vp, and_gate(Vp, S1, C), and_gate(Vp, A, B)),
+    {S, Co}.
+
+ha(Vp, A, B) ->
+    {xor_gate(Vp, A, B), and_gate(Vp, A, B)}.
 
 %% make a monitor for array Ys
 %% true when all variables in Ys are bound

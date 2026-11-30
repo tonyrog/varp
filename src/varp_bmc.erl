@@ -112,7 +112,7 @@ options() ->
 	key => saturate,
 	spec => unsigned,
 	default => 0,
-	description => "Incremental: probe the clauses of every new step at "
+	description => "Incremental: probe the variables of every new step at "
 	    "this saturation level before the search, 0 = off. What every "
 	    "assignment forces is bound for good, equal literals are merged."
       },
@@ -139,6 +139,13 @@ options() ->
 	spec => {union,[float,{enum,[{"infinity",infinity}]}]},
 	default => infinity,
 	description => "Seconds of probing per step."
+      },
+     #{ long => "saturate-subst",
+	key => saturate_subst,
+	spec => {enum,[?BOOL]},
+	default => true,
+	description => "Merge equal literals found by the probing (false: "
+	    "bind the forced ones only)."
       }
     ].
 
@@ -147,7 +154,16 @@ run(Bs, _Param) when is_record(Bs,bs) ->
     {?ERROR, "bmc must be the first plugin", Bs}.
 
 %% Do is the rest of the plugin chain
-drive(Do, Assignments, Formula0, GOpts, Param) ->
+drive(Do, Assignments, Formula0, GOpts0, Param) ->
+    %% --phase auto (the default) is false here: a system model is
+    %% mostly zeros (states, counters, frame rules), and trying true
+    %% first on the pilot model meant 8 h without an answer where
+    %% false gives the counterexample in minutes.  An explicit --phase
+    %% is kept.
+    GOpts = case maps:get(phase, GOpts0, auto) of
+		auto -> GOpts0#{ phase => false };
+		_ -> GOpts0
+	    end,
     Do1 = with_search(with_mode(Do)),
     Bound = list_to_binary(maps:get(bound, Param)),
     %% Either placement works: `varp --no-properties bmc ...' (global, where it
@@ -212,7 +228,8 @@ drive_bounds(Target, KMin, KMax, Step, Bound, Trace, Print,
 				saturate_opts => {maps:get(saturate_friend, Param, 0),
 						  maps:get(saturate_random, Param, 0),
 						  maps:get(saturate_laps, Param, 1),
-						  maps:get(saturate_timeout, Param, infinity)} });
+						  maps:get(saturate_timeout, Param, infinity),
+						  maps:get(saturate_subst, Param, true)} });
 	false ->
 	    loop(KMin, KMax, Step, Bound, Trace, Print,
 		 Do1, Assignments, Formula, GOpts#{ print => false, method => collect })
@@ -352,12 +369,14 @@ istep(K, _KMin, KMax, _Step, _Trace, Print, _Info, _Kind, _BjParam, _GOpts, Bs)
     {?INCONSISTENT, [], Bs};
 istep(K, KMin, KMax, Step, Trace, Print, Info, Kind, BjParam, GOpts, Bs) ->
     Next = K + 1,
-    %% the transition into step K, permanent
+    %% the transition into step K, permanent; the variables it creates
+    %% are the ones saturate probes
+    V0 = varp:get_number_of_variables(Bs#bs.vp),
     StepOk = case K of
 		 0 -> {true, Bs};
 		 _ -> assert_formula(varp_system:next_formula(Info, K), Bs)
 	     end,
-    case saturate_step(StepOk, K, Print, GOpts) of
+    case saturate_step(StepOk, K, V0, Print, GOpts) of
 	{false, Bs1} ->
 	    info(GOpts, Print, "bmc: k=~w no path of that length\n", [K]),
 	    result(Print, "% 0\n", []),
@@ -422,7 +441,7 @@ istep(K, KMin, KMax, Step, Trace, Print, Info, Kind, BjParam, GOpts, Bs) ->
 %% One lap by default: the clauses of the earlier steps were probed
 %% before.  Friend and random variables widen the vector at level 1,
 %% a timeout caps the step.
-saturate_step({true, Bs}, K, Print, GOpts) ->
+saturate_step({true, Bs}, K, V0, Print, GOpts) ->
     case maps:get(saturate, GOpts, 0) of
 	0 -> {true, Bs};
 	Level ->
@@ -431,8 +450,17 @@ saturate_step({true, Bs}, K, Print, GOpts) ->
 	    S0 = varp_nif:getstat(Vp, number_of_subst_variables),
 	    T0 = erlang:monotonic_time(),
 	    %% laps 0 is the saturate convention for "to a fixpoint"
-	    {F, Rnd, Laps, Timeout} = maps:get(saturate_opts, GOpts, {0, 0, 1, infinity}),
-	    R = varp_saturate:saturate(Bs, Level, 0, F, Rnd, Timeout, Laps, 0, true, false),
+	    {F, Rnd, Laps, Timeout, Subst} =
+		maps:get(saturate_opts, GOpts, {0, 0, 1, infinity, true}),
+	    %% Only the variables of this step are probed (what they
+	    %% force on earlier steps follows by propagation).  A lap
+	    %% over every variable started from the first one at every
+	    %% step, so with --saturate-timeout it ran out of time in the
+	    %% old steps and never reached the new one: on a 2.7M variable
+	    %% database the step found nothing from k=9 on.
+	    Segment = fun(X) -> X > V0 end,
+	    R = varp_saturate:saturate(Bs, Level, 0, F, Rnd, Timeout, Laps, 0,
+				       Subst, false, Segment, {undefined, undefined}),
 	    Ts = erlang:convert_time_unit(erlang:monotonic_time()-T0,
 					  native, microsecond) / 1000000,
 	    case R of
@@ -446,7 +474,7 @@ saturate_step({true, Bs}, K, Print, GOpts) ->
 		    {true, Bs1}
 	    end
     end;
-saturate_step(StepOk, _K, _Print, _GOpts) ->
+saturate_step(StepOk, _K, _V0, _Print, _GOpts) ->
     StepOk.
 
 del_clauses(_Vp, false) -> ok;
