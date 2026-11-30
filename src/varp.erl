@@ -464,6 +464,13 @@ global_options() ->
 	 default => false,
 	 description => "use clause hash, speed up validate."
        },
+      #{ long => "pb",
+	 key => pb,
+	 spec => {enum,[{"off",off},{"print",print},{"guard",guard}]},
+	 default => off,
+	 description => "Print the pseudo-Boolean rule every linear comparison "
+	     "would be; guard also prints the guarded rules of its reification."
+       },
       #{ long => "sharing",
 	 key => sharing,
 	 spec =>  {enum,[?BOOL]},

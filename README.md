@@ -148,6 +148,9 @@ search. Follow one with `bt` or `bj`:
     --starexec <bool>          report in starexec format           (false)
     --statistics <bool>        show counters                       (false)
     --sharing <bool>           build an equal subexpression once   (true)
+    --pb <mode>                off|print|guard: print the PB rule of every
+                               linear comparison, guard also its
+                               guarded (big-M) form; a dry run     (off)
     --version, -V              print the version
     --help, -h[=<plugin>]      this, or a plugin's options
     --lib <dir>                circuit library, <name>.varp loaded on use
@@ -259,6 +262,19 @@ multiplier (a shifted add per set bit of `K`) instead of a subtractor
 and a multiplexer per bit of `X`, about a fifth of the clauses of `X / Z`
 for 32 bits.  Signed operands divide as magnitudes as before, so the
 quotient still truncates toward zero.
+
+`--pb print` shows the pseudo-Boolean view of the integer arithmetic
+without changing what is built: every linear comparison prints the rule
+it would be, `pb: v66 <-> -X + Y - Z = 0` for `Y == X + Z`, with the
+reifying literal on the left (a statement `Z = X + Y;` is a fact and
+has none), `wrap` as `Y = (2*X) mod 256`, a slice as `X[2..7]`, a
+non-linear value (a product, a divider, a mux) by its bits `v17..v23`.
+Fixed point rules are in raw units.  The rule is normalised: moved to
+one side, divided by the gcd (`2*X >= 3` is `X >= 2`), decided by the
+bounds of its variables when it can be (`X + Y >= 0` over unsigned is
+`true`).  `--pb guard` also prints the reification as the guarded rules a
+backend would lay down, `S + M*!b >= C` with the big M from the bounds.
+This is the normal form a PB backend would get; see doc/PB.md.
 
 ### Fixed point
 

@@ -972,7 +972,7 @@ bld_(X,{p,<<"wrap">>,[A,T]}, Bs) ->
     Type = type_arg(T, Bs),
     {Y,Bs1} = bld(A, Bs),
     {V,Bs2} = wrap_to(Type, Y, Bs1),
-    set(X, V, Bs2);
+    set(X, V, varp_linear:note_wrap(V, Y, Bs2));
 bld_(X,{p,<<"wrap">>,[A]}, Bs) when is_tuple(X) ->
     bld(X,{p,<<"wrap">>,[A,{type_of,X}]}, Bs);
 bld_(_X,{p,<<"wrap">>,[_A]}, _Bs) ->
@@ -2476,6 +2476,9 @@ join_vector([]) ->
 %% Unary operator
 %%
 operation1(Op, A, Bs) ->
+    varp_linear:note1(Op, undefined, A, operation1_(Op, A, Bs)).
+
+operation1_(Op, A, Bs) ->
     case special_op1(Op, A, Bs) of
 	false ->
 	    case lib_op1(Op, A, Bs) of
@@ -2526,6 +2529,9 @@ builtin1(Op, A, Bs) ->
 operation1(Op, undefined, A, Bs) ->
     operation1(Op, A, Bs);
 operation1(Op, X, A, Bs) ->
+    varp_linear:note1(Op, X, A, operation1_(Op, X, A, Bs)).
+
+operation1_(Op, X, A, Bs) ->
     case special_op1(Op, A, Bs) of
 	false ->
 	    case lib_op1(Op, A, Bs) of
@@ -2573,7 +2579,12 @@ builtin1(Op, X, A, Bs) ->
 %%
 %% Binary operator
 %%
+%% --pb print: the linear form of the result is noted, a comparison
+%% prints the PB rule it would be (varp_linear)
 operation2(Op,A,B,Bs) ->
+    varp_linear:note2(Op, undefined, A, B, operation2_(Op,A,B,Bs)).
+
+operation2_(Op,A,B,Bs) ->
     case special_op2(Op, A, B, Bs) of
 	false ->
 	    case fold2(Op, A, B, Bs) of
@@ -2704,6 +2715,9 @@ operand_kind(Other)               -> Other.
 operation2(Op,undefined,Y,Z,Bs) ->
     operation2(Op,Y,Z,Bs);
 operation2(Op,X,Y,Z,Bs) ->
+    varp_linear:note2(Op, X, Y, Z, operation2_(Op,X,Y,Z,Bs)).
+
+operation2_(Op,X,Y,Z,Bs) ->
     case special_op2(Op, Y, Z, Bs) of
 	false ->
 	    case lib_op2(Op, Y, Z, Bs) of

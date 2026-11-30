@@ -12,7 +12,9 @@ TEST_MODULES=$(basename $(wildcard *_tests.erl))
 
 all: $(TEST_OBJECTS)
 
-$(EBIN)/%.beam: %.erl
+# a test module that includes the record header is rebuilt with it:
+# a stale beam fails every test with badrecord bs
+$(EBIN)/%.beam: %.erl ../src/varp.hrl
 	@mkdir -p $(EBIN)
 	$(ERLC) $(ERLC_FLAGS) -o $(EBIN) $<
 
