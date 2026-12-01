@@ -10,6 +10,8 @@
 %% -define(DEBUG, true).
 %% -compile(export_all).
 -export([build/1, build/2]).
+%% for varp_linear (--ops pb): leaves, define bodies, sharing, wrap
+-export([bld/2, expand_define/2, shared/2, share/3, type_arg/2, wrap_to/3]).
 -export([build_assignment_defs/2]).
 -export([new/0, new/1]).
 -export([add_variable/1, add_atom/1]).
@@ -62,6 +64,7 @@
 %% operators that take booleans and give a boolean, everything else
 %% applied to booleans is arithmetic and widens them to 1 bit vectors
 %% wrap(E) and cast(E) take their type from the destination
+-define(pb_ops(Bs), (map_get(ops, (Bs)#bs.option) =:= pb)).  %% guard safe: a missing key is false
 -define(is_typed_by_target(F), ((F) =:= <<"wrap">> orelse (F) =:= <<"cast">>)).
 
 -define(is_bool_op(Op),
@@ -1195,6 +1198,8 @@ bld_(_X,{lop,'=',L,R={p,F,[_]}}, Bs) when ?is_typed_by_target(F) ->
 bld_(_X,{lop,'=',L,R}, Bs) ->
     {Y,Bs1} = bld(R, Bs),
     operation1('=',L,Y,Bs1);
+bld_(X,T={lop,'neg',_A}, Bs) when ?pb_ops(Bs) ->
+    bld_linear(X, T, Bs);
 bld_(X,{lop,Op,A}, Bs) ->
     {Y,Bs1} = bld(A, Bs),
     operation1(Op, X, Y, Bs1);
@@ -1212,11 +1217,12 @@ bld_(X,{lop,Op,A,{p,F,[E]}}, Bs) when (Op =:= 'eq' orelse Op =:= 'neq'),
 bld_(X,{lop,Op,A={p,F,[_]},B}, Bs) when (Op =:= 'eq' orelse Op =:= 'neq'),
 				      ?is_typed_by_target(F) ->
     bld(X,{lop,Op,B,A}, Bs);
+%% --ops pb: a maximal linear subterm is one column tree
+bld_(X,T={lop,Op,_A,_B}, Bs) when ?pb_ops(Bs), (Op =:= 'add' orelse Op =:= 'sub' orelse
+					     Op =:= 'mul' orelse Op =:= 'shl') ->
+    bld_linear(X, T, Bs);
 bld_(X,_Bld={lop,Op,A,B}, Bs) ->
-    ?dbg1("op = ~p\n", [_Bld]),
-    {Y,Bs1} = bld(A, Bs),
-    {Z,Bs2} = bld(B, Bs1),
-    operation2(Op,X,Y,Z,Bs2);
+    bld_lop2(X, Op, A, B, Bs);
 bld_(X,_Bld={lop,ite,C,T,E}, Bs) ->
     ?dbg1("op = ~p\n", [_Bld]),
     %% a condition known when building picks its branch and the other
@@ -2478,6 +2484,67 @@ join_vector([]) ->
 %%
 %% Unary operator
 %%
+%% --ops pb (varp_linear): the body of a define call with the meta
+%% bindings of its arguments, so a linear body joins the caller's sum;
+%% false for a declared variable, a builtin or anything else
+expand_define(V, Bs) when is_binary(V) -> expand_define_(V, Bs);
+expand_define(V={p,_,_}, Bs) -> expand_define_(V, Bs);
+expand_define(_V, _Bs) -> false.
+
+expand_define_(V, Bs) ->
+    W = expand_meta(V, Bs),
+    case find_var(W, Bs) of
+	error ->
+	    case W of
+		{p,P,Rs} when is_binary(P) ->
+		    case builtin_function(P, length(Rs)) of
+			true -> false;
+			false ->
+			    case match_def(P, Rs, Bs#bs.defs) of
+				false -> false;
+				{Bnd,Def} ->
+				    {ok, Def, maps:merge(Bs#bs.meta, maps:from_list(Bnd))}
+			    end
+		    end;
+		_ -> false
+	    end;
+	_ -> false
+    end.
+
+%% the sharing table (see bld/3) for a term built outside bld
+shared(T, Bs) ->
+    case share_key(T, Bs) of
+	false -> error;
+	Key -> maps:find(Key, Bs#bs.share)
+    end.
+
+share(T, V, Bs) ->
+    case share_key(T, Bs) of
+	false -> Bs;
+	Key -> Bs#bs{ share = maps:put(Key, V, Bs#bs.share) }
+    end.
+
+%% the ordinary way of a binary operator: both operands built, then
+%% the operation (varp_arith, the fix and float layers, --ops lib)
+bld_lop2(X, Op, A, B, Bs) ->
+    {Y,Bs1} = bld(A, Bs),
+    {Z,Bs2} = bld(B, Bs1),
+    operation2(Op,X,Y,Z,Bs2).
+
+%% --ops pb: the linear normal form of the term, materialised as one
+%% tree (varp_linear); not linear (a product of variables, a float754
+%% operand) means the ordinary way
+bld_linear(X, T, Bs) ->
+    case varp_linear:linear_term(X, T, Bs) of
+	{value, V, Bs1} when V =:= X ->
+	    {V, Bs1};          %% built into the destination already
+	{value, V, Bs1} ->
+	    set(X, V, Bs1);
+	{linear, Form, Scale, Bs1} ->
+	    {V, Bs2} = varp_linear:materialize(Form, Scale, Bs1),
+	    set(X, V, Bs2)
+    end.
+
 operation1(Op, A, Bs) ->
     varp_linear:note1(Op, undefined, A, operation1_(Op, A, Bs)).
 

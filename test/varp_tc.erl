@@ -324,5 +324,11 @@ gopts(Opts) when is_map(Opts) ->
     Rest = maps:to_list(maps:remove(meta, Opts)),
     %% undeclared warnings are off unless a case asks for them, so that
     %% they do not pollute the output of every other case
-    G = varp:load_option_list([{print,false},{undeclared,none}|Rest]),
+    %% VARP_TEST_OPS=pb (or lib) runs every case with that encoding
+    %% unless the case says otherwise
+    Env = case os:getenv("VARP_TEST_OPS") of
+	      false -> [];
+	      Ops -> [{ops, list_to_atom(Ops)}]
+	  end,
+    G = varp:load_option_list([{print,false},{undeclared,none}|Env ++ Rest]),
     G#{ meta => Meta }.

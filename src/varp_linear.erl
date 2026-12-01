@@ -29,6 +29,7 @@
 -export([note1/4, note2/5, note_wrap/3, note_ite/5, note_shift/4]).
 -export([of_value/2, from_bits/2, add/2, sub/2, neg/1, scale/2]).
 -export([constraint/3, normalize/1, bounds/1, format/3]).
+-export([linear_term/2, linear_term/3, materialize/3]).
 
 -include("varp.hrl").
 
@@ -40,6 +41,15 @@
 
 -define(is_int_type(T), ((T) =:= uint orelse (T) =:= int orelse
 			 (T) =:= bit orelse (T) =:= bool)).
+
+%% a linear term under construction: the form at a fixed point scale
+%% (0 for integers), a pending float literal at value scale, and
+%% whether a fixed point leaf was seen
+-record(lf, { lin = #lin{} :: #lin{},
+	      scale = 0 :: integer(),
+	      flo = 0.0 :: float(),
+	      lit = false :: boolean(),     %% nothing but float literals so far
+	      fix = false :: boolean() }).
 -define(is_special(V), (is_tuple(V) andalso
 			(is_tuple(element(1, V)) orelse element(1, V) =:= flo))).
 
@@ -545,3 +555,296 @@ runs([], V0, A, Last, _I, S, Acc) ->
 
 stride(undefined) -> 1;
 stride(S) -> S.
+
+%% ------------------------------------------------------------------
+%% --ops pb: the linear normal form of a term, built lazily.
+%%
+%% linear_term(Term, Bs) walks + - unary minus, * and << by an integer
+%% constant without building anything; every other subterm is a leaf,
+%% built with varp_formula:bld/2, whose bits become the atoms.  false
+%% when the term is not linear (a product of two variables, a float754
+%% operand, a float literal times a variable), and the builder takes
+%% its usual path.  Fixed point leaves are raw integers at their scale;
+%% the operands are aligned to the largest scale as to_raw does, a
+%% float literal gets the common scale (the --fixpoint default when
+%% nothing else fixes it).  materialize/3 builds the form as one
+%% column tree (varp_circuit:weighted_sum), with a negative constant
+%% in two's complement at the width the bounds give.
+%% ------------------------------------------------------------------
+linear_term(T, Bs) ->
+    linear_term(undefined, T, Bs).
+
+%% X is the destination of the top level operation, when there is one
+linear_term(X, T, Bs) ->
+    case lt(T, Bs, X) of
+	{value, V, Bs1} -> {value, V, Bs1};
+	{lf, #lf{ flo = Flo, lit = true }, Bs1} ->
+	    {value, {flo, Flo}, Bs1};      %% a float literal stays one, -0.0 too
+	{lf, Lf, Bs1} ->
+	    {Form, Scale, Bs2} = finish(Lf, Bs1),
+	    {linear, Form, Scale, Bs2}
+    end.
+
+%% {lf, Form, Bs} for a linear term, {value, V, Bs} for a built one.
+%% A combination that is not linear (a product of two variables, a
+%% float754 operand) is built right here from the operands as they
+%% are, so nothing is built twice and nothing falls back.
+lt(T, Bs) -> lt(T, Bs, undefined).
+
+lt({op,Op,A,B}, Bs, X) when is_atom(Op), Op =/= ',' -> lt({lop,Op,A,B}, Bs, X);
+lt({op,Op,A}, Bs, X) when is_atom(Op) -> lt({lop,Op,A}, Bs, X);
+lt(T={lop,Op,A,B}, Bs, X) when Op =:= 'add'; Op =:= 'sub' ->
+    both(Op, A, B, Bs, fun(La, Lb) -> combine(Op, La, Lb) end, T, X);
+lt(T={lop,'mul',A,B}, Bs, X) ->
+    case varp_formula:shared(T, Bs) of
+	{ok, V} -> from_value(V, Bs);     %% a product built once already
+	error ->
+    both('mul', A, B, Bs,
+	 fun(La, Lb) ->
+		 case {int_const(La), int_const(Lb)} of
+		     {K, _} when is_integer(K) -> scale_lf(Lb, K);
+		     {_, K} when is_integer(K) -> scale_lf(La, K);
+		     _ -> false
+		 end
+	 end, T, X)
+    end;
+lt(T={lop,'shl',A,B}, Bs, X) ->
+    both('shl', A, B, Bs,
+	 fun(La, Lb) ->
+		 case int_const(Lb) of
+		     K when is_integer(K), K >= 0 -> scale_lf(La, 1 bsl K);
+		     _ -> false
+		 end
+	 end, T, X);
+lt({lop,'neg',A}, Bs, X) ->
+    case lt(A, Bs) of
+	{lf, La, Bs1} -> {lf, scale_lf(La, -1), Bs1};
+	{value, V, Bs1} ->
+	    {V1, Bs2} = varp_formula:operation1('neg', X, V, Bs1),
+	    {value, V1, Bs2}
+    end;
+lt(W, Bs, _X) when is_integer(W) -> {lf, #lf{ lin = #lin{ const = W } }, Bs};
+lt({const,W}, Bs, _X) when is_integer(W) -> {lf, #lf{ lin = #lin{ const = W } }, Bs};
+lt(W, Bs, _X) when is_float(W) -> {lf, #lf{ flo = W, lit = true }, Bs};
+lt({const,W}, Bs, _X) when is_float(W) -> {lf, #lf{ flo = W, lit = true }, Bs};
+%% wrap(E, T) of a linear E: the low N bits of the tree, nothing above
+%% is built; an integer into a fixed point target is scaled first as
+%% wrap_to does.  Other cases (a non-linear E, a float754 target, a
+%% fixed point into an integer) go to wrap_to on the value.
+lt(W={p,<<"wrap">>,[E,T]}, Bs, _X) ->
+    Type = varp_formula:type_arg(T, Bs),
+    case lt(E, Bs) of
+	{lf, Lf, Bs1} ->
+	    {Form, S, Bs2} = finish(Lf, Bs1),
+	    case Type of
+		{Ty, N} when is_integer(N), (Ty =:= uint orelse Ty =:= int), S =:= 0 ->
+		    from_value_(materialize_wrap(Form, N, Ty, Bs2));
+		{{fix,F}, N} when is_integer(N), S =:= F ->
+		    from_value_(materialize_wrap(Form, N, {fix,F}, Bs2));
+		{{fix,F}, N} when is_integer(N), S =:= 0 ->
+		    from_value_(materialize_wrap(scale(Form, 1 bsl F), N, {fix,F}, Bs2));
+		_ ->
+		    {V, Bs3} = materialize(Form, S, Bs2),
+		    from_value_(wrap_value(Type, W, V, Bs3))
+	    end;
+	{value, V, Bs1} ->
+	    from_value_(wrap_value(Type, W, V, Bs1))
+    end;
+lt(T, Bs, _X) ->
+    case varp_formula:expand_define(T, Bs) of
+	{ok, Def, Meta} ->
+	    %% the body with the arguments bound, in the caller's sum
+	    Meta0 = Bs#bs.meta,
+	    case lt(Def, Bs#bs{ meta = Meta }) of
+		{lf, L, Bs1} -> {lf, L, Bs1#bs{ meta = Meta0 }};
+		{value, V, Bs1} -> {value, V, Bs1#bs{ meta = Meta0 }}
+	    end;
+	false ->
+	    {V, Bs1} = varp_formula:bld(T, Bs),
+	    from_value(V, Bs1)
+    end.
+
+wrap_value(Type, _W, V, Bs) ->
+    varp_formula:wrap_to(Type, V, Bs).
+
+from_value_({V, Bs}) -> from_value(V, Bs).
+
+from_value(V, Bs) ->
+    case leaf(V) of
+	false -> {value, V, Bs};
+	Lf -> {lf, Lf, Bs}
+    end.
+
+%% both operands; Fun combines two forms or says false, and then the
+%% operation is built on the values and shared under its term
+both(Op, A, B, Bs, Fun, T, X) ->
+    {Ra, Bs1} = lt_(A, Bs),
+    {Rb, Bs2} = lt_(B, Bs1),
+    case {Ra, Rb} of
+	{{lf, La}, {lf, Lb}} ->
+	    case Fun(La, Lb) of
+		false -> built(Op, T, La, Lb, Bs2, X);
+		L -> {lf, L, Bs2}
+	    end;
+	_ ->
+	    built(Op, T, Ra, Rb, Bs2, X)
+    end.
+
+lt_(T, Bs) ->
+    case lt(T, Bs) of
+	{lf, L, Bs1} -> {{lf, L}, Bs1};
+	{value, V, Bs1} -> {{value, V}, Bs1}
+    end.
+
+%% into the destination X when the operation is the top one ("Z = X
+%% << K;" takes its width from Z), shared only when it is not
+built(Op, T, Ra, Rb, Bs, X) ->
+    {Va, Bs1} = val(Ra, Bs),
+    {Vb, Bs2} = val(Rb, Bs1),
+    case X of
+	undefined ->
+	    {V, Bs3} = varp_formula:operation2(Op, Va, Vb, Bs2),
+	    {value, V, varp_formula:share(T, V, Bs3)};
+	_ ->
+	    {V, Bs3} = varp_formula:operation2(Op, X, Va, Vb, Bs2),
+	    {value, V, Bs3}
+    end.
+
+%% an operand as a value: a form is materialised, a lone float
+%% literal stays a literal (the fix layer gives it its scale)
+val({value, V}, Bs) -> {V, Bs};
+val({lf, L}, Bs) -> val(L, Bs);
+val(#lf{}=L, Bs) when L#lf.lin =:= #lin{}, L#lf.flo == 0.0, not L#lf.fix ->
+    {varp_arith:uconst(0), Bs};
+val(#lf{ flo = Flo, lit = true }, Bs) ->
+    {{flo, Flo}, Bs};
+val(L=#lf{}, Bs) ->
+    {Form, Scale, Bs1} = finish(L, Bs),
+    materialize(Form, Scale, Bs1).
+
+leaf({T,_N,Bits}) when ?is_int_type(T) ->
+    #lf{ lin = from_bits(Bits, T =:= int) };
+leaf({{fix,F},_N,Bits}) ->
+    #lf{ lin = from_bits(Bits, true), scale = F, fix = true };
+leaf({bool,L}) ->
+    #lf{ lin = from_bits([L], false) };
+leaf({flo,V}) when is_float(V) ->
+    #lf{ flo = V };
+leaf(_) ->
+    false.
+
+%% an integer constant, not a fixed point one and no float
+int_const(#lf{ lin = #lin{ terms = Ts, const = K }, flo = Flo, fix = false })
+  when map_size(Ts) =:= 0, Flo == 0.0 -> K;
+int_const(_) -> false.
+
+%% (no -0.0: a float is compared with == and /= throughout, since
+%% -0.0 does not match the pattern 0.0)
+scale_lf(L=#lf{ lin = Lin, flo = Flo }, K) ->
+    L#lf{ lin = scale(Lin, K), flo = Flo * K }.   %% -0.0 stays -0.0
+
+%% the operands at the larger scale, as to_raw aligns them
+combine(Op, La, Lb) ->
+    S = erlang:max(La#lf.scale, Lb#lf.scale),
+    #lf{ lin = A } = rescale(La, S),
+    #lf{ lin = B } = rescale(Lb, S),
+    Lin = case Op of
+	      'add' -> add(A, B);
+	      'sub' -> sub(A, B)
+	  end,
+    Flo = case Op of
+	      'add' -> La#lf.flo + Lb#lf.flo;
+	      'sub' -> La#lf.flo - Lb#lf.flo
+	  end,
+    #lf{ lin = Lin, scale = S, flo = Flo, fix = La#lf.fix orelse Lb#lf.fix,
+	 lit = La#lf.lit andalso Lb#lf.lit }.
+
+rescale(L=#lf{ scale = S }, S) -> L;
+rescale(L=#lf{ lin = Lin, scale = S0 }, S) ->
+    L#lf{ lin = scale(Lin, 1 bsl (S - S0)), scale = S }.
+
+%% {Form, Scale, Bs}: a float literal makes the term fixed point at
+%% the common scale, or at the --fixpoint default when nothing else is
+finish(#lf{ lin = Lin, fix = false, flo = Flo }, Bs) when Flo == 0.0 ->
+    {Lin, 0, Bs};
+finish(#lf{ lin = Lin, scale = S0, fix = Fix, flo = Flo }, Bs) ->
+    S = case Fix of
+	    true -> S0;
+	    false -> maps:get(fixpoint, Bs#bs.option, 16)
+	end,
+    Lin1 = case Fix of
+	       true -> Lin;
+	       false -> scale(Lin, 1 bsl S)
+	   end,
+    {Lin1#lin{ const = Lin1#lin.const + round(Flo * (1 bsl S)) }, S, Bs}.
+
+%% the form as a value: one column tree.  A negative coefficient
+%% -b*y is b*~y - b, so the tree adds positive terms and a constant
+%% C'; when C' is negative the result can be, and it is built in two's
+%% complement at the width W of its bounds as the low W bits of the
+%% tree with the constant C' mod 2^W.  Scale > 0 makes it fixed point,
+%% whose raw integer is signed.
+materialize(#lin{ terms = Ts, const = C }, Scale, Bs) when map_size(Ts) =:= 0 ->
+    V = case {C < 0, Scale} of
+	    {false, 0} -> varp_arith:uconst(C);
+	    _ -> varp_arith:iconst(C)
+	end,
+    {typed(V, Scale), Bs};
+materialize(Lin, Scale, Bs) ->
+    Key = {Lin, Scale},
+    case maps:find(Key, Bs#bs.forms) of
+	{ok, V} -> {V, Bs};      %% the same form built once
+	error ->
+	    {V, Bs1} = materialize_(Lin, Scale, Bs),
+	    {V, Bs1#bs{ forms = maps:put(Key, V, Bs1#bs.forms) }}
+    end.
+
+%% the low N bits of the form as Ty (uint | int | {fix,F}): wrap
+materialize_wrap(Lin, N, Ty, Bs) ->
+    Key = {Lin, {wrap, N, Ty}},
+    case maps:find(Key, Bs#bs.forms) of
+	{ok, V} -> {V, Bs};
+	error ->
+	    {Terms, Cp, _Umax} = tree_terms(Lin),
+	    M = 1 bsl N,
+	    K = ((Cp rem M) + M) rem M,
+	    Bits0 = varp_circuit:weighted_sum(Bs#bs.vp, Terms, K, N),
+	    Bits = Bits0 ++ lists:duplicate(N - length(Bits0), false),
+	    V = case Ty of
+		    uint -> {uint, N, Bits};
+		    int -> {int, N, Bits};
+		    {fix,_} -> {Ty, N, Bits}
+		end,
+	    Bs1 = case enabled(Bs) of
+		      true -> element(2, store(V, Lin#lin{ mod = M }, Bs));
+		      false -> Bs
+		  end,
+	    {V, Bs1#bs{ forms = maps:put(Key, V, Bs1#bs.forms) }}
+    end.
+
+%% the tree's terms (positive weights, a negative coefficient on the
+%% negated literal), the constant C' and the largest sum
+tree_terms(#lin{ terms = Ts, const = C }) ->
+    Terms = [case A > 0 of
+		 true -> {A, X};
+		 false -> {-A, -X}
+	     end || {X, A} <- maps:to_list(Ts)],
+    Negative = lists:sum([-A || {_, A} <- maps:to_list(Ts), A < 0]),
+    {Terms, C - Negative, lists:sum([A || {A, _} <- Terms])}.
+
+materialize_(Lin=#lin{ terms = Ts, const = C }, Scale, Bs) ->
+    V = varp_circuit:signed_sum(Bs#bs.vp, [{A, X} || {X, A} <- maps:to_list(Ts)], C),
+    V1 = case {V, Scale} of
+	     {_, 0} -> V;
+	     {{int, _, _}, _} -> typed(V, Scale);
+	     {{uint, N, Bits}, _} -> typed({int, N + 1, Bits ++ [false]}, Scale)
+	 end,
+    %% --pb print sees the form behind the bits
+    case enabled(Bs) of
+	true -> store(V1, Lin, Bs);
+	false -> {V1, Bs}
+    end.
+
+typed(V, 0) -> V;
+typed({int, N, Bits}, S) -> {{fix, S}, N, Bits};
+typed({uint, N, Bits}, S) -> {{fix, S}, N + 1, Bits ++ [false]}.

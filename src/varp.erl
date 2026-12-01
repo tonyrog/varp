@@ -320,11 +320,13 @@ global_options() ->
 	 key => ops,
 	 spec => {enum,
 		  [{"builtin",builtin},
-		   {"lib",lib}
+		   {"lib",lib},
+		   {"pb",pb}
 		  ]},
 	 default => builtin,
 	 description => "Build the arithmetic and comparison operators from "
-	     "the circuit library (lib) or the built in encoders (builtin)."
+	     "the circuit library (lib) or the built in encoders (builtin); "
+	     "pb builds every linear expression as one column tree."
        },
       #{ long => "locals",
 	 key => locals,

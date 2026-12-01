@@ -124,6 +124,7 @@
 	 subst=[],             %% var/function substitution(s)
 	 share=#{} :: map(),   %% built subterms: {Term,Subst,Meta} => value
 	 linear=#{} :: map(),  %% --pb: value => its linear form (varp_linear)
+	 forms=#{} :: map(),   %% --ops pb: {Form,Scale} => the value built
 	 literals=#{} :: #{ atom() => true },
 	 assert=[],            %% list of assertions [A1,...An]
 	 input=[],             %% list of input modules [I1,...In]

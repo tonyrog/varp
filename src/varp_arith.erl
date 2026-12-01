@@ -217,8 +217,25 @@ multiply(Vp,A,B) ->
 	{zero, _} -> {uint,1,[false]};
 	{_, N} when is_integer(N) -> shl(Vp, xarg(Ct,A), uconst(N));
 	{N, _} when is_integer(N) -> shl(Vp, xarg(Ct,B), uconst(N));
-	_ -> multiply_(Vp, Ct, A, B)
+	_ ->
+	    case {vconst(A), vconst(B)} of
+		{_, K} when is_integer(K) -> multiply_const(Vp, Ct, A, K);
+		{K, _} when is_integer(K) -> multiply_const(Vp, Ct, B, K);
+		_ -> multiply_(Vp, Ct, A, B)
+	    end
     end.
+
+%% by a constant: one column tree over the bits with the weights
+%% K*2^i (the sign bit of a signed operand negative), about a fifth
+%% fewer clauses than the shifted adds of multiply_
+multiply_const(Vp, Ct, A, K) ->
+    {At, An, Ax} = xarg(Ct, A),
+    Terms = [{case {At, I} of
+		  {int, _} when I =:= An - 1 -> -(K bsl I);
+		  _ -> K bsl I
+	      end, X} || {I, X} <- lists:zip(lists:seq(0, An - 1), Ax)],
+    {Rt, Rn, Rx} = varp_circuit:signed_sum(Vp, Terms, 0),
+    normalize(Rt, Rn, Rx).
 
 %% the exponent of a constant power of two, zero for 0, false otherwise
 power_of_two(0) -> zero;

@@ -415,7 +415,8 @@ istep(K, KMin, KMax, Step, Trace, Print, Info, Kind, BjParam, GOpts, Bs) ->
 			    %% with its clauses: back to the table of the transition
 			    retire(Bs4, A, Mark, GOpts),
 			    istep(Next, KMin, KMax, Step, Trace, Print, Info,
-				  Kind, BjParam, GOpts, Bs4#bs{ share = Bs1#bs.share });
+				  Kind, BjParam, GOpts, Bs4#bs{ share = Bs1#bs.share,
+								forms = Bs1#bs.forms });
 			[Model|_] ->
 			    result(Print, "bmc: counterexample at k=~w\n", [K]),
 			    trace_out(Trace, Print, Model, GOpts),

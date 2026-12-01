@@ -2,6 +2,7 @@
 %%% on the raw integers, the conversions and the model output.
 -module(varp_fixpoint_tests).
 -include_lib("eunit/include/eunit.hrl").
+-include("../src/varp.hrl").
 
 v(Text, Var) -> v(Text, Var, #{}).
 v(Text, Var, Opts) ->
@@ -323,7 +324,29 @@ pb_print_test() ->
     %% is linear, the shift down is an atom with a definition
     [D5, L5] = Lines(D ++ "Y == X * 0.1"),
     ?assert(string:find(D5, ":= (6554*X) >> 16") =/= nomatch),
-    ?assert(string:find(L5, "+ Y = 0") =/= nomatch),
+    ?assert(string:find(L5, "<-> ") =/= nomatch andalso string:find(L5, "+ Y ") =/= nomatch),
     [D6] = Lines("declare X:32/fixpoint, I:16/signed; I == floor(X)"),
     ?assert(string:find(D6, "X[16..31] := (X) >> 16") =/= nomatch orelse
 	    string:find(D6, "I - X[16..31] = 0") =/= nomatch).
+
+nvars(Text, Opts) ->
+    {_, _, Bs} = varp_tc:run(Text, [{satisfy,[]}], Opts),
+    varp:get_number_of_variables(Bs#bs.vp).
+nvars(Text) -> nvars(Text, #{}).
+
+%% --ops pb on fixed point: the same models as the raw integer path
+pb_ops_test_() ->
+    Same = fun(F) -> ?_assertEqual(varp_tc:models(F), varp_tc:models(F, #{ops => pb})) end,
+    {timeout, 300,
+     [{F, Same(F)} ||
+	 F <- ["declare X:8/fixpoint(4), Y:8/fixpoint(4); Y == X + 0.25",
+	       "declare X:8/fixpoint(4), Y:8/fixpoint(4), Z:8/fixpoint(4); Y == 3*X - Z + 1.5",
+	       "declare X:8/fixpoint(4), Y:8/fixpoint(4); Y == X * 0.5 + 1.0",
+	       "declare X:8/fixpoint(4), Y:8/fixpoint(4); Y > X - 0.5 && Y < X + 0.5",
+	       "declare X:4, Y:8/fixpoint(4); Y == X + 0.5",
+	       "declare X:8/fixpoint(4), I:5/signed; I == floor(X + 0.5)",
+	       "declare X:8/fixpoint(4), Y:8/fixpoint(4); Y == wrap(X + 7.0, 8/fixpoint(4))"]]
+     ++ [{"fewer variables", fun() ->
+	     F = "declare X:32/fixpoint, Y:32/fixpoint, Z:32/fixpoint; Y == 3*X - Z + 1.5",
+	     ?assert(nvars(F, #{ops => pb}) < nvars(F, #{ops => builtin}))
+	 end}]}.

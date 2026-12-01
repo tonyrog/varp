@@ -680,7 +680,8 @@ arith_fold_test() ->
     %% the statement form keeps the width of the target: 20 in 3 bits
     ?assertEqual(4,   v("declare X:3, Y:3; Y = X * 4; X == 5", "Y")),
     %% --carry true asks for a carry that X + 0 never has
-    ?assertEqual(0, length(varp_tc:models("declare X:4, Y:4; X == 5 && Y == X + 0", #{carry => true}))),
+    %% --carry is a status of the adder, which --ops pb does not build
+    ?assertEqual(0, length(varp_tc:models("declare X:4, Y:4; X == 5 && Y == X + 0", #{carry => true, ops => builtin}))),
     ?assertEqual(16, length(varp_tc:models("declare X:4, Y:4; Y == X + 0", #{carry => false}))).
 
 %% a constant operand of a bitwise operator folds in the gates: the
@@ -802,3 +803,32 @@ pb_print_test() ->
     %% nothing printed without the flag
     Out = varp_tc:capture(fun() -> varp_tc:run("declare X:8, Y:8; X < Y", [{satisfy,[]}]) end),
     ?assertEqual(nomatch, string:find(lists:flatten(Out), "pb:")).
+
+%% --ops pb: every linear expression is one column tree; the models
+%% are those of the builtin encoders, the clauses fewer
+pb_ops_test_() ->
+    Same = fun(F) -> ?_assertEqual(varp_tc:models(F), varp_tc:models(F, #{ops => pb})) end,
+    {timeout, 300,
+     [{F, Same(F)} ||
+	 F <- ["declare X:4, Y:4, Z:4, W:6; W == 3*X + 2*Z - Y + 5",
+	       "declare X:4, Y:4; Y == -(X) + 7",
+	       "declare X:4, Y:4; X - Y >= 3",
+	       "declare X:4/signed, Y:4/signed, Z:5/signed; Z == X - Y - 1",
+	       "declare X:4/signed, Y:4; Y == X + 9",
+	       "declare X:4, Y:4; Y == wrap(X + X + 1, 4/unsigned)",
+	       "declare X:4, Y:4, Z:4; Z == (X + Y) * Y",
+	       "declare X:4, Y:4, Z:6; Z == (X << 2) + Y",
+	       "declare X:4, Y:4, Z:4; Z = X + Y;",
+	       "declare A, B, X:3; X == A + B + 1",
+	       "declare X:4, Y:4; (X + 1 > Y) && (Y - X <= 2)",
+	       "declare X:4, Y:4, C; Y == (C ? X + 1 : X - 1)",
+	       "declare X:4, Y:4; Y == max(X + 1, 7 - X)",
+	       "declare X(i):3, Y:6; Y == [SUM i=1..3] X(i) && X(1) + X(2) >= 3",
+	       "declare X:4, Y:4; wrap(X + Y, 4/unsigned) == 3 && fits(X + Y, 4/unsigned)"]]
+     ++ [{"fewer variables", fun() ->
+	     F = "declare X:8, Y:8, Z:8, W:10; W == 3*X + 2*Z - Y + 5",
+	     ?assert(nvars(F, #{ops => pb}) < nvars(F, #{ops => builtin})),
+	     %% X + X + 1 is wiring, so wrap of it is too
+	     W = "declare X:8, Y:8; Y == wrap(X + X + 1, 8/unsigned)",
+	     ?assert(nvars(W, #{ops => pb}) =< nvars("declare X:8, Y:8; Y == X", #{ops => pb}))
+	 end}]}.

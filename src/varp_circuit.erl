@@ -54,7 +54,9 @@
 -export([set/3]).
 -export([half_adder/3, half_adder/4, half_adder/5]).
 -export([full_adder/3, full_adder/4, full_adder/5, full_adder/6]).
--export([column_sum/2, column_sum/3, weighted_sum/2, weighted_sum/3]).
+-export([column_sum/2, column_sum/3, column_sum/4]).
+-export([weighted_sum/2, weighted_sum/3, weighted_sum/4]).
+-export([signed_sum/3]).
 
 -export([clause/2, clause/3]).
 
@@ -778,6 +780,12 @@ weighted_sum(Vp, Terms) ->
 weighted_sum(Vp, Terms, Const) when is_integer(Const), Const >= 0 ->
     column_sum(Vp, weighted_columns(Terms, []), Const).
 
+%% the low Width bits only (the sum modulo 2^Width): the columns
+%% above are never built, which is what wrap and a two's complement
+%% result need
+weighted_sum(Vp, Terms, Const, Width) when is_integer(Const), Const >= 0 ->
+    column_sum(Vp, weighted_columns(Terms, []), Const, Width).
+
 %% the columns of the terms: column i holds the literals whose
 %% weight has bit i set
 weighted_columns([], Columns) ->
@@ -787,21 +795,57 @@ weighted_columns(Terms, Columns) ->
     Rest = [{W bsr 1, L} || {W, L} <- Terms, W bsr 1 > 0],
     weighted_columns(Rest, [Here|Columns]).
 
+%% A sum with signed coefficients as a value: {uint,N,Bits} when it
+%% cannot be negative, else {int,W,Bits} in two's complement at the
+%% width W of its bounds.  A term -b*y is b*~y - b, so the tree adds
+%% positive terms and the constant C' = Const - sum of the b; when
+%% C' is negative the low W bits of the tree with C' mod 2^W are the
+%% two's complement result, and the columns above W are not built.
+signed_sum(Vp, Terms0, Const) ->
+    Terms = [case A > 0 of
+		 true -> {A, X};
+		 false -> {-A, inv(X)}
+	     end || {A, X} <- Terms0, A =/= 0],
+    Negative = lists:sum([-A || {A, _} <- Terms0, A < 0]),
+    Cp = Const - Negative,
+    Umax = lists:sum([A || {A, _} <- Terms]),
+    case Cp >= 0 of
+	true ->
+	    Bits = weighted_sum(Vp, Terms, Cp),
+	    case Bits of
+		[] -> {uint, 1, [false]};
+		_ -> {uint, length(Bits), Bits}
+	    end;
+	false ->
+	    W = erlang:max(varp_math:signed_size(Cp),
+			   varp_math:signed_size(Umax + Cp)),
+	    M = 1 bsl W,
+	    K = ((Cp rem M) + M) rem M,
+	    Bits0 = weighted_sum(Vp, Terms, K, W),
+	    {int, W, Bits0 ++ lists:duplicate(W - length(Bits0), false)}
+    end.
+
 column_sum(Vp, Columns) ->
     column_sum(Vp, Columns, 0).
 
 column_sum(Vp, Columns, Const) when is_integer(Const), Const >= 0 ->
-    column_sum_(Vp, Columns, Const, []).
+    column_sum_(Vp, Columns, Const, infinity, []).
+
+column_sum(Vp, Columns, Const, Width) when is_integer(Const), Const >= 0,
+					    is_integer(Width), Width >= 0 ->
+    column_sum_(Vp, Columns, Const, Width, []).
 
 %% Const is what is still to be added from this column up; the
 %% trues of a column are counted into it, so the adders see
 %% literals only (a true in a full adder would just cost gates that
 %% fold).  Carries are literals prepended to the next column.
-column_sum_(_Vp, [], 0, Acc) ->
+column_sum_(_Vp, _Cols, _Const, Width, Acc) when length(Acc) =:= Width ->
     lists:reverse(Acc);
-column_sum_(Vp, [], Const, Acc) ->
-    column_sum_(Vp, [[]], Const, Acc);
-column_sum_(Vp, [Col|Cols], Const, Acc) ->
+column_sum_(_Vp, [], 0, _Width, Acc) ->
+    lists:reverse(Acc);
+column_sum_(Vp, [], Const, Width, Acc) ->
+    column_sum_(Vp, [[]], Const, Width, Acc);
+column_sum_(Vp, [Col|Cols], Const, Width, Acc) ->
     {Lits, Ones} = lists:partition(fun(L) -> not is_boolean(L) end,
 				   [L || L <- Col, L =/= false]),
     K = Const + length(Ones),
@@ -811,7 +855,7 @@ column_sum_(Vp, [Col|Cols], Const, Acc) ->
 		[] when Carries =:= [] -> [];
 		[] -> [Carries]
 	    end,
-    column_sum_(Vp, Cols1, K bsr 1, [Bit|Acc]).
+    column_sum_(Vp, Cols1, K bsr 1, Width, [Bit|Acc]).
 
 %% reduce the literals of a column to one bit; One is the constant
 %% bit of the column (0 or 1), carried into the sums as a literal

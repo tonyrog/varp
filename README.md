@@ -162,7 +162,9 @@ search. Follow one with `bt` or `bj`:
 Encoding and search behaviour:
 
     --adder plain|fast                  style of adder            (plain)
-    --ops builtin|lib                   operators (also <<< >>>) from the circuit library (builtin)
+    --ops builtin|lib|pb                operators from the circuit library (lib),
+                                        or linear expressions as one column
+                                        tree each (pb)                (builtin)
     --locals <bool>                     show circuit locals in models (false)
     --assoc left|right|balanced|none    how all/any are built     (none)
     --carry, --borrow, --overflow       true|false|ignore         (ignore)
@@ -262,6 +264,22 @@ multiplier (a shifted add per set bit of `K`) instead of a subtractor
 and a multiplexer per bit of `X`, about a fifth of the clauses of `X / Z`
 for 32 bits.  Signed operands divide as magnitudes as before, so the
 quotient still truncates toward zero.
+
+A multiplication by a constant is a column tree over the bits with
+the weights `K*2^i` (`X * 6554` at 32 bits: 3369 clauses, the shifted
+adds took 3963; the candyspeak pilot model at bmc k=2 went from 336k
+to 218k clauses on that alone); a power of two is still a shift.
+
+`--ops pb` builds every linear expression as one column tree: `W ==
+3*X + 2*Z - Y + 5` is a single carry-save tree over the bits of X, Z
+and Y with the constant folded in, instead of a multiplier, two adders
+and a subtractor; `Y == 3*X - Z + 1.5` in fixed point drops from 4189
+to 1379 clauses, and `wrap(X + X + 1, 8/unsigned)` is wiring.  Products
+of variables, divisions and float754 take their usual path.  The models
+are the same as with the builtin encoders (the test suite runs in both
+with `VARP_TEST_OPS=pb make test`).  The adder status options
+`--carry`, `--borrow` and `--overflow` have no adder to act on under
+`--ops pb`, so they do nothing there.
 
 `--pb print` shows the pseudo-Boolean view of the integer arithmetic
 without changing what is built: every linear comparison prints the rule
