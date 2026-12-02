@@ -165,6 +165,8 @@ Encoding and search behaviour:
     --ops builtin|lib|pb                operators from the circuit library (lib),
                                         or linear expressions as one column
                                         tree each (pb)                (builtin)
+    --rules <bool>                      under --ops pb, a comparison is a rule
+                                        in the solver, not a sign tree (true)
     --locals <bool>                     show circuit locals in models (false)
     --assoc left|right|balanced|none    how all/any are built     (none)
     --carry, --borrow, --overflow       true|false|ignore         (ignore)
@@ -277,7 +279,22 @@ and a subtractor; `Y == 3*X - Z + 1.5` in fixed point drops from 4189
 to 1379 clauses, and `wrap(X + X + 1, 8/unsigned)` is wiring.  Products
 of variables, divisions and float754 take their usual path.  The models
 are the same as with the builtin encoders (the test suite runs in both
-with `VARP_TEST_OPS=pb make test`).  The adder status options
+with `VARP_TEST_OPS=pb make test`).  A comparison of two linear sides
+is a **rule in the solver**: `sum a_i*l_i >= c` over the bits, kept
+and propagated by the NIF (`varp_nif:add_rule`) and explained to the
+conflict analysis when it is part of one, with no clauses of its own;
+`X < Y` over 8 bits is 17 variables and no clauses where the
+comparator was 51 and 112, `X - Y >= 3` over 4 bits 9 and none where
+it was 39 and 95.  A comparison is reified, `b <-> sum >= c`, as two
+rules with `b` weighted so the false side lets the sum go.  An
+equality or `!=` is not a rule: two bounds over the bits of a number
+propagate next to nothing until most bits are decided, so it stays
+the sign tree, as does a sum too wide for a rule (coefficients past
+2^62) and everything under `--rules false`: the difference as one
+column tree when an estimate says that is smaller than two trees and a
+comparator (`Y > X - 0.5` in fixed point: 832 to 666 clauses), and
+nothing at all when the widths decide it (`X + Y >= 0` over unsigned).
+The adder status options
 `--carry`, `--borrow` and `--overflow` have no adder to act on under
 `--ops pb`, so they do nothing there.
 

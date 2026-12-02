@@ -328,6 +328,14 @@ global_options() ->
 	     "the circuit library (lib) or the built in encoders (builtin); "
 	     "pb builds every linear expression as one column tree."
        },
+      #{ long => "rules",
+	 key => rules,
+	 spec => {enum,[?BOOL]},
+	 default => true,
+	 description => "Under --ops pb, a linear comparison is a rule in "
+	     "the solver (sum a_i*l_i >= c, propagated and explained there) "
+	     "rather than a sign tree of clauses."
+       },
       #{ long => "locals",
 	 key => locals,
 	 spec => {enum,[?BOOL]},
@@ -742,6 +750,7 @@ load_source({file, File}, L, GOpts) ->
     case file_kind(File, L) of
 	formula -> with_file(File, fun(Data) -> load_formula(File, Data, L, GOpts) end);
 	dimacs  -> with_file(File, fun(Data) -> load_dimacs(File, Data, L) end);
+	opb -> with_file(File, fun(Data) -> load_opb(File, Data, L) end);
 	data    -> load_data(File, L)
     end.
 
@@ -749,6 +758,7 @@ file_kind(File, L) ->
     Inputs = maps:get(input, L#loaded.sections, []),
     case string:lowercase(filename:extension(File)) of
 	E when E =:= ".cnf"; E =:= ".snf"; E =:= ".dimacs" -> dimacs;
+	E when E =:= ".opb"; E =:= ".pbo" -> opb;
 	E when E =:= ".txt"; E =:= ".dat" -> data;
 	".varp" -> formula;
 	_ when Inputs =/= [] -> data;
@@ -780,6 +790,16 @@ load_dimacs(File, Data, L) ->
 	Clauses = {Kind, {_NVars, _NClauses, Sections, _CLs}} when
 	      Kind =:= cnf; Kind =:= snf ->
 	    {ok, add(L, Sections, [], Clauses)}
+    end.
+
+load_opb(File, Data, L) ->
+    case varp_opb:parse(Data) of
+	{{error, Ln, Reason}, _} ->
+	    io:format("~s:~w error: ~p\n", [File, Ln, Reason]),
+	    {error, Reason};
+	{Kind, Clauses} when
+	      Kind =:= pbs; Kind =:= pbo ->
+	    {ok, add(L, [], [], Clauses)}
     end.
 
 load_data(File, L) ->

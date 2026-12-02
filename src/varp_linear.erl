@@ -29,7 +29,7 @@
 -export([note1/4, note2/5, note_wrap/3, note_ite/5, note_shift/4]).
 -export([of_value/2, from_bits/2, add/2, sub/2, neg/1, scale/2]).
 -export([constraint/3, normalize/1, bounds/1, format/3]).
--export([linear_term/2, linear_term/3, materialize/3]).
+-export([linear_term/2, linear_term/3, linear_compare/5, materialize/3]).
 
 -include("varp.hrl").
 
@@ -729,7 +729,7 @@ leaf({{fix,F},_N,Bits}) ->
 leaf({bool,L}) ->
     #lf{ lin = from_bits([L], false) };
 leaf({flo,V}) when is_float(V) ->
-    #lf{ flo = V };
+    #lf{ flo = V, lit = true };     %% sqrt(2) folded: a literal, not fixed point
 leaf(_) ->
     false.
 
@@ -761,7 +761,8 @@ combine(Op, La, Lb) ->
 
 rescale(L=#lf{ scale = S }, S) -> L;
 rescale(L=#lf{ lin = Lin, scale = S0 }, S) ->
-    L#lf{ lin = scale(Lin, 1 bsl (S - S0)), scale = S }.
+    %% aligned to a fixed point scale it is fixed point from here on
+    L#lf{ lin = scale(Lin, 1 bsl (S - S0)), scale = S, fix = true }.
 
 %% {Form, Scale, Bs}: a float literal makes the term fixed point at
 %% the common scale, or at the --fixpoint default when nothing else is
@@ -848,3 +849,174 @@ materialize_(Lin=#lin{ terms = Ts, const = C }, Scale, Bs) ->
 typed(V, 0) -> V;
 typed({int, N, Bits}, S) -> {{fix, S}, N, Bits};
 typed({uint, N, Bits}, S) -> {{fix, S}, N + 1, Bits ++ [false]}.
+
+%% ------------------------------------------------------------------
+%% --ops pb: a comparison of two linear sides as one rule.
+%%
+%% A op B is A - B op 0: the difference is one form, normalised as a
+%% rule (constant to the right, divided by the gcd, decided by the
+%% bounds when they decide it), built as one two's complement tree,
+%% and the answer is its sign bit (>=) or the zero test of its bits
+%% (= and !=).  A side that is not linear (a float754 value) makes it
+%% the ordinary comparison of the two values.  Returns {value,
+%% {bool,L}, Bs}; the destination X is used by the ordinary path only.
+%% ------------------------------------------------------------------
+linear_compare(X, Op, A, B, Bs) ->
+    {Ra, Bs1} = lt_(A, Bs),
+    {Rb, Bs2} = lt_(B, Bs1),
+    case {Ra, Rb} of
+	{{lf, La}, {lf, Lb}} ->
+	    Diff = combine('sub', La, Lb),
+	    {Form, S, Bs3} = finish(Diff, Bs2),
+	    Rule = constraint(Op, Form, #lin{}),
+	    %% the difference as one tree, or the two sides and a
+	    %% comparator: whichever the estimate says is smaller.  Two
+	    %% plain vectors compare cheaper than they subtract; a side
+	    %% with a constant or several terms folds into the difference.
+	    case Rule =:= true orelse Rule =:= false orelse nif_rule(Rule, Bs3) orelse
+		est_rule(Rule) + width_of(La, Lb, S) div 8 < est_sides(Op, La, Lb, S) of
+		true ->
+		    {L, Bs4} = rule_literal(Rule, Bs3),
+		    case enabled(Bs4) of
+			true -> io:format("pb: ~s\n", [format(Rule, L, Bs4)]);
+			false -> ok
+		    end,
+		    {value, {bool, L}, Bs4};
+		false ->
+		    compare_sides(X, Op, La, Lb, S, Bs3)
+	    end;
+	_ ->
+	    {Va, Bs3} = val(Ra, Bs2),
+	    {Vb, Bs4} = val(Rb, Bs3),
+	    {V, Bs5} = varp_formula:operation2(Op, X, Va, Vb, Bs4),
+	    {value, V, Bs5}
+    end.
+
+%% the two sides as values at the common scale, compared as usual
+%% (varp_arith's comparators; --pb print notes the rule there)
+compare_sides(X, Op, La, Lb, S, Bs) ->
+    {Fa, _, Bs1} = finish(rescale(La, S), Bs),
+    {Fb, _, Bs2} = finish(rescale(Lb, S), Bs1),
+    {Va, Bs3} = materialize(Fa, S, Bs2),
+    {Vb, Bs4} = materialize(Fb, S, Bs3),
+    {V, Bs5} = varp_formula:operation2(Op, X, Va, Vb, Bs4),
+    {value, V, Bs5}.
+
+%% cost in full adders: a tree costs its input bits less its width,
+%% a comparator about one per bit, an equality half of one
+est_rule({RelOp, Lin, C}) ->
+    est_tree(Lin#lin{ const = Lin#lin.const - C }) +
+	case RelOp of '>=' -> 0; _ -> width(Lin) div 2 end.
+
+%% a comparator against a constant folds to a few gates per bit
+est_sides(Op, La, Lb, S) ->
+    #lf{ lin = A } = rescale(La, S),
+    #lf{ lin = B } = rescale(Lb, S),
+    N = width_of(La, Lb, S),
+    Const = int_const(La) =/= false orelse int_const(Lb) =/= false,
+    est_tree(A) + est_tree(B) +
+	case {Op, Const} of
+	    {_, true} -> N div 4;
+	    {'eq', _} -> N div 2;
+	    {'neq', _} -> N div 2;
+	    _ -> N
+	end.
+
+width_of(La, Lb, S) ->
+    #lf{ lin = A } = rescale(La, S),
+    #lf{ lin = B } = rescale(Lb, S),
+    erlang:max(width(A), width(B)).
+
+est_tree(Lin) ->
+    {Terms, Cp, _Umax} = tree_terms(Lin),
+    W = width(Lin),
+    %% a negative constant goes in as its two's complement, many ones
+    M = 1 bsl W,
+    K = ((Cp rem M) + M) rem M,
+    Inputs = lists:sum([popcount(A) || {A, _} <- Terms]) + popcount(K),
+    erlang:max(0, Inputs - W).
+
+width(Lin) ->
+    {Lo, Hi} = bounds(Lin),
+    erlang:max(varp_math:unsigned_size(erlang:max(Hi, 0)),
+	       varp_math:unsigned_size(erlang:max(-Lo, 0))) + 1.
+
+popcount(0) -> 0;
+popcount(N) -> (N band 1) + popcount(N bsr 1).
+
+%% the literal of a normalised rule: Sum >= C is the sign of Sum - C
+%% being clear, Sum = C is Sum - C being all zero
+rule_literal(true, Bs) -> {true, Bs};
+rule_literal(false, Bs) -> {false, Bs};
+rule_literal(Rule = {RelOp, Lin, C}, Bs) ->
+    case nif_rule(Rule, Bs) of
+	true -> rule_literal_nif(RelOp, Lin, C, Bs);
+	false -> rule_literal_tree(Rule, Bs)
+    end.
+
+%% --rules (default under --ops pb): a >= comparison the solver can
+%% take is a rule there (varp_nif:add_rule); an equality is not (see
+%% rule_literal_nif), nor a sum too wide
+nif_rule({RelOp, Lin, C}, Bs) ->
+    RelOp =:= '>=' andalso maps:get(rules, Bs#bs.option, true)
+	andalso fits_rule(Lin, C).
+
+%% what the solver's rule takes: coefficients and the bound within 2^62
+%% and their sum below 2^63; a wider sum goes to the sign tree
+fits_rule(#lin{ terms = Ts, const = K }, C) ->
+    Lim = 1 bsl 62,
+    abs(C - K) =< Lim andalso
+	lists:all(fun(A) -> abs(A) =< Lim end, maps:values(Ts)) andalso
+	lists:sum([abs(A) || A <- maps:values(Ts)]) + abs(C - K) < 2 * Lim.
+
+%% b <-> sum >= C as two rules, b weighted to let the other side go:
+%% sum + (C - lo)*!b >= C holds whatever the sum when b is false, and
+%% -sum + (hi - C + 1)*b >= 1 - C (sum <= C - 1) holds whatever it is
+%% when b is true; lo and hi are the least and the most the sum can be.
+%% A rule whose literals cannot satisfy it, or that the values violate,
+%% is a contradiction, as a clause is.
+%%
+%% An equality is NOT two rules: over the bits of a number they
+%% propagate next to nothing until most bits are decided (X == 1000.0
+%% at 32 bits ran 750k conflicts under backtracking without finding
+%% the one model), where the tree's bits are facts at once.  It stays
+%% a column tree until the column propagator exists (doc/PB.md).
+rule_literal_nif('>=', #lin{ terms = Ts, const = K }, C, Bs) ->
+    {ge_literal([{A, V} || {V, A} <- maps:to_list(Ts)], C - K, Bs), Bs}.
+
+ge_literal(Terms, C, Bs) ->
+    Lo = lists:sum([min(A, 0) || {A, _} <- Terms]),
+    Hi = lists:sum([max(A, 0) || {A, _} <- Terms]),
+    if C =< Lo -> true;
+       C > Hi -> false;
+       true ->
+	    Vp = Bs#bs.vp,
+	    B = varp_circuit:var(Vp),
+	    rule(Vp, Terms ++ [{C - Lo, -B}], C),
+	    rule(Vp, [{-A, V} || {A, V} <- Terms] ++ [{Hi - C + 1, B}], 1 - C),
+	    B
+    end.
+
+rule(Vp, Terms, C) ->
+    case varp_nif:add_rule(Vp, Terms, C) of
+	false -> throw(contradiction);
+	{false, _} -> throw(contradiction);
+	_ -> ok
+    end.
+
+%% the comparison as a sign tree: the difference built as a column
+%% tree (materialize) and its sign bit, or none/any of its bits
+rule_literal_tree({RelOp, Lin, C}, Bs) ->
+    {V, Bs1} = materialize(Lin#lin{ const = Lin#lin.const - C }, 0, Bs),
+    Vp = Bs1#bs.vp,
+    L = case {RelOp, V} of
+	    {'>=', {uint, _, _}} -> true;             %% never negative
+	    {'>=', {int, _, Bits}} -> neg_lit(lists:last(Bits));
+	    {'=', {_, _, Bits}} -> varp_circuit:none(Vp, Bits);
+	    {'!=', {_, _, Bits}} -> varp_circuit:any(Vp, Bits)
+	end,
+    {L, Bs1}.
+
+neg_lit(true) -> false;
+neg_lit(false) -> true;
+neg_lit(L) -> -L.

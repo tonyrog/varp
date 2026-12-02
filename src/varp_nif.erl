@@ -55,6 +55,7 @@
 -export([bcp/1, bcp/2, bcp/3]).
 -export([nbcp/1]).
 -export([vbcp/2, vbcp/3]).
+-export([add_rule/3, get_rule/2, del_rule/2, rule_count/1]).
 -export([add_clause/2]).
 -export([add_clause/3]).
 -export([find_clause/2]).
@@ -536,6 +537,34 @@ vbcp(_Vp, _Xs, _SingleLevel) ->
 			     integer().
 clauseset_size(_Vp, _Si) ->
     ?nif_stub().    
+
+%% A pseudo-Boolean rule, sum Ai*Li >= C, any signs: true when it
+%% holds already (or its one term is bound), false when it cannot hold,
+%% else {Ok, Rix}, Ok false when the values as they are violate it.  A
+%% rule all of whose coefficients are the bound is a clause and gives
+%% add_clause's answer.  The rule propagates in bcp and explains itself
+%% to the conflict analysis (doc/PB.md).
+-spec add_rule(Vp::varp(), Terms::[{integer(), literal()}], C::integer()) ->
+	  boolean() | {boolean(), non_neg_integer()}.
+add_rule(_Vp, Terms, C) when is_list(Terms), is_integer(C) ->
+    ?nif_stub().
+
+%% The rule as stored: its terms (positive coefficients), bound and
+%% slack (the coefficients of the terms not false); false for one gone
+-spec get_rule(Vp::varp(), Rix::non_neg_integer()) ->
+	  false | #{terms := [{pos_integer(), literal()}],
+		    c := pos_integer(), slack := non_neg_integer()}.
+get_rule(_Vp, Rix) when is_integer(Rix), Rix >= 0 ->
+    ?nif_stub().
+
+-spec del_rule(Vp::varp(), Rix::non_neg_integer()) -> boolean().
+del_rule(_Vp, Rix) when is_integer(Rix), Rix >= 0 ->
+    ?nif_stub().
+
+%% The next rule index: rules added after a mark are Mark..Count-1
+-spec rule_count(Vp::varp()) -> non_neg_integer().
+rule_count(_Vp) ->
+    ?nif_stub().
 
 -spec add_clause(Vp::varp(),Ls::[literal()]) ->
 			false | error | integer().

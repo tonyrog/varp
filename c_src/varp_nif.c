@@ -266,6 +266,10 @@ static void varp_unload(ErlNifEnv* env, void* priv_data);
     NIF( "vbcp",                3,  varp_vbcp ) \
     NIF( "undo",                1,  varp_undo ) \
     NIF( "undo",                2,  varp_undo ) \
+    NIF( "add_rule",            3,  varp_add_rule ) \
+    NIF( "get_rule",            2,  varp_get_rule ) \
+    NIF( "del_rule",            2,  varp_del_rule ) \
+    NIF( "rule_count",          1,  varp_rule_count ) \
     NIF( "add_clause",          2,  varp_add_clause ) \
     NIF( "add_clause",          3,  varp_add_clause ) \
     NIF( "get_clause",          2,  varp_get_clause ) \
@@ -449,11 +453,24 @@ typedef struct _watch_t
     lit_t blocker;
 } watch_t;
 
+// A pseudo-Boolean rule (pbrule_t below) watches every literal of
+// its sum; the entry carries the coefficient, so the counter moves
+// without loading the rule.
+struct _pbrule_t;
+typedef struct _pbwatch_t
+{
+    struct _pbrule_t* rp;
+    uint64_t a;
+} pbwatch_t;
+
 typedef struct _literal_t
 {
     watch_t* ws;               // clauses watching this literal
     uint32_t nws;              // number of entries in ws
     uint32_t cws;              // capacity of ws
+    pbwatch_t* pws;            // rules whose sum has this literal
+    uint32_t npws;
+    uint32_t cpws;
     dynarray_t* xref;          // (cix_t) cross references when enabled
     dynarray_t* sref;          // (sref_t) list of symbol/pos references
 } literal_t;
@@ -466,6 +483,15 @@ typedef int32_t  pos_t;             // literal position type (-1 = invalid)
 #define MAKE_CIX(si,ix)  ((((cix_t)(si))<<30)|(ix))
 #define GET_SI(cix)      ((int)(((cix)>>30) & 3))
 #define GET_IX(cix)      ((cix)&0x3FFFFFFFL)
+
+// A rule as a reason: a cix in ALPHA with bit 29 set, a range the
+// learnt set never reaches; the sentinels above are excluded.  Where a
+// reason is read (conflict analysis, minimize) reason_clause/3 builds
+// the rule's explanation for the occasion, get_clause gives NULL.
+#define PB_FLAG          ((cix_t)1 << 29)
+#define MAKE_PB_CIX(rix) MAKE_CIX(ALPHA, PB_FLAG | (rix))
+#define IS_PB_CIX(cix)   ((((cix) >> 29) == 7) && ((cix) < CLAUSE_FALSE))
+#define PB_RIX(cix)      (GET_IX(cix) & (PB_FLAG-1))
 
 typedef struct _sref_t
 {
@@ -481,6 +507,7 @@ typedef struct _varlev_t
     cix_t   implication_clause;    
     int32_t level;
     ival_t  phase;
+    uint32_t tpos;                 // position on the trail (over all levels)
 } varlev_t;
 
 typedef struct _variable_t     // :cdlink_t in cdlist_t
@@ -535,11 +562,37 @@ typedef struct _clause_t
 	unsigned delete:1;    // marked for deletion
 	unsigned dynamic:1;   // not in a segment
 	unsigned mon:1;       // monitor clause
+	unsigned pbtmp:1;     // a rule's reason, built for one analysis
 	// unsigned select:2;    // 0=mon,1=2-clause,2=3-clause,3=n_clause	
     };
     uint64_t stamp;          // last used time (bcp_counter clock)
     lit_t lit[];             // literal array
 } clause_t;
+
+// A pseudo-Boolean rule: sum a_i*l_i >= c, a_i > 0, c > 0, the terms by
+// coefficient descending (doc/PB.md).  slack is the sum of the
+// coefficients of the terms not false -- what the sum can still
+// reach.  It is moved on every assignment and undone with it
+// (pb_assign/pb_unassign), so no scan on backtrack.  Below c the rule
+// conflicts; a term with a > slack - c is implied true.  The rule
+// watches every literal of its sum.
+typedef struct _pbterm_t
+{
+    lit_t    l;
+    uint64_t a;             // at most 2^62, the sum of them below 2^63
+} pbterm_t;
+
+typedef struct _pbrule_t
+{
+    uint32_t rix;            // index in vp->rules
+    uint32_t n;              // number of terms
+    uint64_t c;              // the bound
+    uint64_t slack;          // sum of a over the terms not false
+    struct {
+	unsigned conflict:1; // in conflicting_clauses
+    };
+    pbterm_t t[];
+} pbrule_t;
 
 #define MAX_CLAUSE_LENGTH ((MAX_CLAUSE_SEGMENT_SIZE-CLAUSE_ALIGNMENT)/sizeof(clause_t))
 
@@ -737,6 +790,8 @@ typedef struct _varp_t {
 
     dynvar(lit_t*, tlit);          // temporary clause
     dynvar(lit_t*, ulit);          // temporary clause
+    dynvar(pbrule_t**, rules);     // pseudo-Boolean rules, NULL where deleted
+    dynvar(lit_t*, plit);          // a rule's reason under construction
 
     allocator_t dyn_allocator;     // heap storage for dyn_t
     allocator_t var_allocator;     // heap storage for variable_t
@@ -744,6 +799,9 @@ typedef struct _varp_t {
     allocator_t sub_allocator;     // heap storage for subscription_t
     allocator_t hlink_allocator;   // heap storage for hlink_t
 } varp_t;
+
+static clause_t* clause_dyn_alloc(varp_t* vp, size_t size);
+static int pb_clone(varp_t* vp, varp_t* vp0);
 
 #define LL_TRUE(vp)    (&(vp)->constant.lit[LIT_POS])
 #define LL_FALSE(vp)   (&(vp)->constant.lit[LIT_NEG])
@@ -1577,6 +1635,8 @@ static int decompress_int(uint8_t* ptr)
 
 static inline clause_t* get_clause(varp_t* vp, cix_t index)
 {
+    if (IS_PB_CIX(index))
+	return NULL;
     return vp->clauseset[GET_SI(index)][GET_IX(index)];
 }
 
@@ -1700,6 +1760,8 @@ static inline void set_lev_phase(varp_t* vp, lit_t xp,
     vlp->level = level;
     vlp->implication_clause = cix;
     vlp->phase = phase;
+    // after push_l: the literal is the last on its level
+    vlp->tpos = vp->bnd[level].offs + vp->bnd[level].size - 1;
 }
 
 static inline void set_lev(varp_t* vp, lit_t xp, int level, cix_t cix)
@@ -2009,8 +2071,17 @@ static void unmark_all(varp_t* vp)
 static void clear_conflict_marks(varp_t* vp,cix_t* cixv, size_t len)
 {
     while(len--) {
-	clause_t* cp = get_clause(vp, *cixv++);
-	cp->conflict = 0;
+	cix_t cix = *cixv++;
+	if (IS_PB_CIX(cix)) {
+	    uint32_t rix = PB_RIX(cix);
+	    if ((rix < dynvar_size(vp->rules)) && (vp->rules[rix] != NULL))
+		vp->rules[rix]->conflict = 0;
+	}
+	else {
+	    clause_t* cp = get_clause(vp, cix);
+	    if (cp != NULL)
+		cp->conflict = 0;
+	}
     }
 }
 
@@ -2707,6 +2778,160 @@ static inline void push_l(varp_t* vp, lit_t xp, int level)
     bindings(vp, bp)[bp->size++] = xp;
 }
 
+//
+// Pseudo-Boolean rules: sum a_i*l_i >= c (pbrule_t, doc/PB.md)
+//
+
+static inline pbrule_t* get_rule(varp_t* vp, uint32_t rix)
+{
+    return (rix < dynvar_size(vp->rules)) ? vp->rules[rix] : NULL;
+}
+
+// xl was made true: the rules whose sum has its negation lose it
+static inline void pb_assign(varp_t* vp, lit_t xl)
+{
+    literal_t* lp = l2ll(vp, neg_l(xl));
+    uint32_t i;
+    for (i = 0; i < lp->npws; i++)
+	lp->pws[i].rp->slack -= lp->pws[i].a;
+}
+
+static inline void pb_unassign(varp_t* vp, lit_t xl)
+{
+    literal_t* lp = l2ll(vp, neg_l(xl));
+    uint32_t i;
+    for (i = 0; i < lp->npws; i++)
+	lp->pws[i].rp->slack += lp->pws[i].a;
+}
+
+static int pbwatch_push(varp_t* vp, lit_t xl, pbrule_t* rp, uint64_t a)
+{
+    literal_t* lp = l2ll(vp, xl);
+    if (lp->npws == lp->cpws) {
+	uint32_t cap = lp->cpws ? 2*lp->cpws : 4;
+	pbwatch_t* ws = VARP_REALLOC(lp->pws, cap*sizeof(pbwatch_t));
+	if (ws == NULL) return -1;
+	lp->pws = ws;
+	lp->cpws = cap;
+    }
+    lp->pws[lp->npws].rp = rp;
+    lp->pws[lp->npws].a = a;
+    lp->npws++;
+    return 0;
+}
+
+static void pbwatch_remove(varp_t* vp, pbrule_t* rp, lit_t xl)
+{
+    literal_t* lp = l2ll(vp, xl);
+    uint32_t i;
+    for (i = 0; i < lp->npws; i++) {
+	if (lp->pws[i].rp == rp) {
+	    lp->pws[i] = lp->pws[lp->npws-1];
+	    lp->npws--;
+	    return;
+	}
+    }
+}
+
+// The reason a rule gives, into plit: for a conflict (forl ==
+// LIT_NONE) its false literals; for forl, implied true by it, forl and
+// the literals that were false when it was implied -- those before it
+// on the trail, so one made false after it is not blamed.  As a
+// clause every literal but forl is false, which is what the analysis
+// expects of a reason.
+static int pb_reason(varp_t* vp, pbrule_t* rp, lit_t forl)
+{
+    uint32_t i;
+    uint32_t tpos = (forl == LIT_NONE) ? 0xFFFFFFFF
+	: vp->var_lev[INDEX(forl)].tpos;
+
+    dynvar_resize(vp->plit, 0);
+    if (forl != LIT_NONE)
+	dynvar_append(vp->plit, &forl);
+    for (i = 0; i < rp->n; i++) {
+	lit_t l = rp->t[i].l;
+	if ((get_value(vp, l) == I_FALSE) &&
+	    (vp->var_lev[INDEX(l)].tpos < tpos))
+	    dynvar_append(vp->plit, &l);
+    }
+#ifdef PB_DEBUG
+    {
+	int flev = (forl == LIT_NONE) ? vp->level : vp->var_lev[INDEX(forl)].level;
+	int fpos = -1, k;
+	if (forl != LIT_NONE) {
+	    lit_t* tv = bindings(vp, &vp->bnd[flev]);
+	    for (k = 0; k < vp->bnd[flev].size; k++)
+		if (L_VAR(tv[k]) == L_VAR(forl)) fpos = k;
+	    if (fpos < 0)
+		enif_fprintf(stderr, "pb_reason: forl %d not on its level %d trail (tpos %u offs %u)\r\n",
+			     export_l(forl), flev, tpos, vp->bnd[flev].offs);
+	}
+	for (i = 1 - (forl == LIT_NONE); i < (int)dynvar_size(vp->plit); i++) {
+	    lit_t l = vp->plit[i];
+	    int lev = vp->var_lev[INDEX(l)].level;
+	    int lpos = -1;
+	    lit_t* tv = (lev >= 0) ? bindings(vp, &vp->bnd[lev]) : NULL;
+	    if (lev >= 0)
+		for (k = 0; k < vp->bnd[lev].size; k++)
+		    if (L_VAR(tv[k]) == L_VAR(l)) lpos = k;
+	    if ((lev > flev) || (lpos < 0) || ((forl != LIT_NONE) && (lev == flev) && (lpos >= fpos)))
+		enif_fprintf(stderr, "pb_reason: bad literal %d level %d pos %d (tpos %u) for %d level %d pos %d (tpos %u), vp->level %d offs %u/%u\r\n",
+			     export_l(l), lev, lpos, vp->var_lev[INDEX(l)].tpos,
+			     (forl == LIT_NONE) ? 0 : export_l(forl), flev, fpos, tpos, vp->level,
+			     (lev >= 0) ? vp->bnd[lev].offs : 0, vp->bnd[flev].offs);
+	}
+    }
+#endif
+    return (int) dynvar_size(vp->plit);
+}
+
+// The same as a clause of its own (pbtmp), for the code that walks
+// reasons as clauses; release_reason frees it.
+static clause_t* pb_reason_clause(varp_t* vp, pbrule_t* rp, lit_t forl)
+{
+    int n = pb_reason(vp, rp, forl);
+    clause_t* cp;
+    if ((cp = clause_dyn_alloc(vp, n)) == NULL)
+	return NULL;
+    cp->cix = MAKE_PB_CIX(rp->rix);
+    cp->size = n;
+    cp->lsize = n;
+    cp->hvalue = 0;
+    cp->dead = 0;
+    cp->conflict = 0;
+    cp->watched = 0;
+    cp->unwatch = 0;
+    cp->delete = 0;
+    cp->mon = 0;
+    cp->pbtmp = 1;
+    cp->stamp = 0;
+    memcpy(cp->lit, vp->plit, n*sizeof(lit_t));
+    return cp;
+}
+
+// The clause behind a reason: the clause itself, or a rule's reason
+// built for the occasion (forl the literal it implied, LIT_NONE for a
+// conflict).  NULL for no clause.
+static clause_t* reason_clause(varp_t* vp, cix_t cix, lit_t forl)
+{
+    if (IS_PB_CIX(cix)) {
+	pbrule_t* rp = get_rule(vp, PB_RIX(cix));
+	return (rp == NULL) ? NULL : pb_reason_clause(vp, rp, forl);
+    }
+    return get_clause(vp, cix);
+}
+
+static void release_reason(clause_t* cp)
+{
+    if ((cp != NULL) && cp->pbtmp) {
+#if defined(__WIN32__) || defined(_WIN32)
+	_aligned_free(cp);
+#else
+	free(cp);
+#endif
+    }
+}
+
 static inline void put_nq_l(varp_t* vp, lit_t xp, ival_t ivalue,
 			    cix_t cix, int level)
 {
@@ -2717,6 +2942,7 @@ static inline void put_nq_l(varp_t* vp, lit_t xp, ival_t ivalue,
     ASSERT(!I_CONST(get_value(vp, xp)));
 
     push_l(vp, xp ^ I_SIGN(ivalue), level);
+    pb_assign(vp, xp ^ I_SIGN(ivalue));
     ivalue ^= L_SIGN(xp);
     set_value(vp, xp, ivalue);
     set_lev_phase(vp, xp, level, cix, ivalue);
@@ -2810,6 +3036,7 @@ static void unbind_level(varp_t* vp, int level)
 	// remember phase, but skip decision
 	// (may have to check that bvp[0] really is a decision)
 	// if ( i>0 ) var_l(vp, xl)->phase = 2|L_SIGN(xl);
+	pb_unassign(vp, xl);
 	order_unbind(vp, xl);
 	set_lev(vp, xl, -1, CLAUSE_NONE);
     }
@@ -2824,6 +3051,9 @@ static void ll_init(literal_t* lp, variable_t* var, bool_t neg)
     lp->ws       = NULL;
     lp->nws      = 0;
     lp->cws      = 0;
+    lp->pws      = NULL;
+    lp->npws     = 0;
+    lp->cpws     = 0;
     lp->xref     = NULL;
     lp->sref     = NULL;
 }
@@ -3052,6 +3282,7 @@ static clause_t* clause_alloc(varp_t* vp, int si, size_t size)
 	cp->size = size;  // used
 	cp->lsize = size; // allocated
 	cp->mon = 0;
+	cp->pbtmp = 0;      // a real clause; release_reason frees only a rule's reason
 	// cp->select = (size > 3) ? 3 : size-1;
 	cp->dead = 0;
 	cp->conflict = 0;
@@ -3291,6 +3522,12 @@ static int vif_get_cix(ErlNifEnv* env,varp_t* vp,ERL_NIF_TERM term,cix_t* cixp)
     int ix, si;
     if (!enif_get_uint(env, term, &cix))
 	return 0;
+    if (IS_PB_CIX(cix)) {    // a rule as a reason
+	if (get_rule(vp, PB_RIX(cix)) == NULL)
+	    return 0;
+	*cixp = cix;
+	return 1;
+    }
     si = GET_SI(cix);
     if ((ix = GET_IX(cix)) >= (int)dynvec_size(vp->clauseset,si))
 	return 0;
@@ -3459,9 +3696,16 @@ static void cleanup(varp_t* vp)
 	dynarray_destroy(vp, vp->var_map[i]->lit[1].xref);
 	if (vp->var_map[i]->lit[0].ws) VARP_FREE(vp->var_map[i]->lit[0].ws);
 	if (vp->var_map[i]->lit[1].ws) VARP_FREE(vp->var_map[i]->lit[1].ws);
+	if (vp->var_map[i]->lit[0].pws) VARP_FREE(vp->var_map[i]->lit[0].pws);
+	if (vp->var_map[i]->lit[1].pws) VARP_FREE(vp->var_map[i]->lit[1].pws);
 	dynarray_destroy(vp, vp->var_map[i]->lit[0].sref);
 	dynarray_destroy(vp, vp->var_map[i]->lit[1].sref);	
     }
+    for (i = 0; i < (int)dynvar_size(vp->rules); i++) {
+	if (vp->rules[i] != NULL) VARP_FREE(vp->rules[i]);
+    }
+    dynvar_clear(vp->rules);
+    dynvar_clear(vp->plit);
 
     dynvar_clear(vp->var_map);
     dynvar_clear(vp->bnd_map);
@@ -4000,6 +4244,10 @@ static int setup(varp_t* vp, varp_config_t* config)
 	vp->cdead[i] = 0;
     }
 
+    if (dynvar_init(vp->rules, 0) < 0)
+	return -1;
+    if (dynvar_init(vp->plit, 0) < 0)
+	return -1;
     if (dynvar_init(vp->tlit, 0) < 0)
 	goto error;
     if (dynvar_init(vp->ulit, 0) < 0)
@@ -5743,10 +5991,12 @@ static inline cix_t get_implication(varp_t* vp, lit_t xl)
     return vp->var_lev[INDEX(xl)].implication_clause;
 }
 
+// The reason xl (a false literal) was implied, as a clause: a rule's
+// is built here and goes with release_reason
 static inline clause_t* get_implication_clause(varp_t* vp, lit_t xl)
 {
     cix_t cix = get_implication(vp, xl);
-    return (cix == CLAUSE_NONE) ? NULL : get_clause(vp, cix);
+    return (cix == CLAUSE_NONE) ? NULL : reason_clause(vp, cix, neg_l(xl));
 }
 
 // check if (dp - l) is a sub-clause of cp (all literals except l are marked)
@@ -5806,8 +6056,9 @@ static int rec_clause_mark(varp_t* vp, clause_t* dp, lit_t u, int depth)
 		all_marked = 0;
 	    }
 	    else {
-		clause_t* dp1 = get_clause(vp, cix);
+		clause_t* dp1 = reason_clause(vp, cix, neg_l(xl));
 		int marked = rec_clause_mark(vp, dp1, neg_l(xl), depth+1);
+		release_reason(dp1);
 		set_marks(vp, xl, LIT_MARK2);  // mark visited
 		if (marked) set_marks(vp, xl, LIT_MARKU); // cache result
 		DBGM("%s%s REC (marked=%d)\r\n",
@@ -5884,11 +6135,12 @@ static ERL_NIF_TERM varp_minimize(ErlNifEnv* env, int argc,
 		if ((cix = vlp->implication_clause) != CLAUSE_NONE) {
 		    lit_t nxl = neg_l(xl);
 		    if (!is_marked(vp, nxl, LIT_MARK1)) {
-			clause_t* dp = get_clause(vp, cix);
+			clause_t* dp = reason_clause(vp, cix, xl);
 			if (is_clause_marked(vp, dp, xl, LIT_MARK1)) {
 			    set_marks(vp, nxl, LIT_MARK1);
 			    COUNT(vp, MARK_COUNTER);
 			}
+			release_reason(dp);
 		    }
 		}
 	    }
@@ -5900,8 +6152,11 @@ static ERL_NIF_TERM varp_minimize(ErlNifEnv* env, int argc,
 	    clause_t* dp;
 	    if ((dp = get_implication_clause(vp, xl)) == NULL)
 		dynvar_append(vp->tlit, &xl);
-	    else if (!is_clause_marked(vp, dp, neg_l(xl), LIT_MARK1))
-		dynvar_append(vp->tlit, &xl);
+	    else {
+		if (!is_clause_marked(vp, dp, neg_l(xl), LIT_MARK1))
+		    dynvar_append(vp->tlit, &xl);
+		release_reason(dp);
+	    }
 	}
 	break;
     case m_recursive:
@@ -5910,8 +6165,11 @@ static ERL_NIF_TERM varp_minimize(ErlNifEnv* env, int argc,
 	    clause_t* dp;
 	    if ((dp = get_implication_clause(vp, xl)) == NULL)
 		dynvar_append(vp->tlit, &xl);
-	    else if (!rec_clause_mark(vp, dp, neg_l(xl), 0))
-		dynvar_append(vp->tlit, &xl);
+	    else {
+		if (!rec_clause_mark(vp, dp, neg_l(xl), 0))
+		    dynvar_append(vp->tlit, &xl);
+		release_reason(dp);
+	    }
 	}
 	break;
     default:
@@ -6398,6 +6656,8 @@ static ERL_NIF_TERM varp_clone(ErlNifEnv* env, int argc,
 	    }
 	}
     }
+    if ((opt.clauseset & (1 << DELTA)) && (pb_clone(vp, vp0) < 0))
+	goto error;
 
     varc = enif_make_resource(env,vp);
     enif_release_resource(vp);
@@ -6712,6 +6972,55 @@ static int bcp_turbo(varp_t* vp, lit_t xp)
 #define NEXT do { wlp = &wl->next; goto next; } while(0)
 // #define NEXT goto next1
 
+// xl was made false: every rule whose sum has it lost a's worth of
+// slack already (pb_assign).  Below c the rule is a conflict,
+// recorded as the clauses are; else every term whose coefficient the
+// slack cannot spare is implied true, the rule its reason.  The terms
+// are by coefficient descending, so the walk stops at the first that
+// fits.
+static int pb_propagate(varp_t* vp, lit_t xl, int level)
+{
+    literal_t* lp = l2ll(vp, xl);
+    uint32_t i;
+    int r = 0;
+
+    for (i = 0; i < lp->npws; i++) {
+	pbrule_t* rp = lp->pws[i].rp;
+	uint64_t room;
+	uint32_t j;
+
+	if (rp->conflict)
+	    continue;
+	if (rp->slack < rp->c) {
+	    cix_t cix = MAKE_PB_CIX(rp->rix);
+	    if (vp->max_conflicting == 1) {
+		vp->conflicting_clauses[vp->num_conflicting++] = cix;
+		return -1;
+	    }
+	    else if (vp->num_conflicting < vp->max_conflicting) {
+		vp->conflicting_clauses[vp->num_conflicting++] = cix;
+		rp->conflict = 1;
+		r = -1;
+		continue;
+	    }
+	    else
+		return -1;
+	}
+	if (r < 0)
+	    continue;
+	room = rp->slack - rp->c;
+	for (j = 0; (j < rp->n) && (rp->t[j].a > room); j++) {
+	    lit_t l = rp->t[j].l;
+	    if (get_value(vp, l) == I_UNDEF) {
+		put_nq_l(vp, l, I_TRUE, MAKE_PB_CIX(rp->rix), level);
+		if (vp->opt.qtype != q_fifo)
+		    qs_push(vp, neg_l(l));
+	    }
+	}
+    }
+    return r;
+}
+
 // Propagate the falsity of xl: walk the clauses watching xl.
 // The vector is compacted in place while walking: entries that stay are
 // copied down to j, entries whose watch moves are dropped.
@@ -6724,6 +7033,16 @@ static int bcp_clauses(varp_t* vp, lit_t xl, int level, int depth)
     int r = 0;
 
     DBG_BCP("%sBcp_clauses: %s\r\n", indent(level),format_lit(vp, neg_l(xl)));
+
+    // the rules whose sum has xl: a conflict among them ends the
+    // propagation when one conflict is all that is collected, else
+    // the clauses are walked too
+    if (lp->npws && (pb_propagate(vp, xl, level) < 0)) {
+	if ((vp->max_conflicting == 1) ||
+	    (vp->num_conflicting >= vp->max_conflicting))
+	    return -1;
+	r = -1;
+    }
 
     while (i < n) {
 	watch_t w = ws[i++];
@@ -6869,6 +7188,38 @@ out:
     return r;
 }
 
+#ifdef PB_DEBUG
+// every rule's slack as it should be, every trail literal's tpos as
+// its slot; said when not
+static void pb_debug_check(varp_t* vp, const char* where)
+{
+    size_t i;
+    int lev;
+    for (i = 0; i < dynvar_size(vp->rules); i++) {
+	pbrule_t* rp = vp->rules[i];
+	uint64_t s = 0;
+	uint32_t j;
+	if (rp == NULL) continue;
+	for (j = 0; j < rp->n; j++)
+	    if (get_value(vp, rp->t[j].l) != I_FALSE) s += rp->t[j].a;
+	if (s != rp->slack)
+	    enif_fprintf(stderr, "%s: rule %u slack %lu should be %lu (level %d)\r\n",
+			 where, rp->rix, (unsigned long) rp->slack, (unsigned long) s, vp->level);
+    }
+    for (lev = 0; lev <= vp->level; lev++) {
+	lit_t* tv = bindings(vp, &vp->bnd[lev]);
+	int k;
+	for (k = 0; k < vp->bnd[lev].size; k++) {
+	    varlev_t* vlp = &vp->var_lev[INDEX(tv[k])];
+	    if ((vlp->level != lev) || (vlp->tpos != vp->bnd[lev].offs + k))
+		enif_fprintf(stderr, "%s: trail %d@%d (slot %u) has level %d tpos %u\r\n",
+			     where, export_l(tv[k]), lev, vp->bnd[lev].offs + k,
+			     vlp->level, vlp->tpos);
+	}
+    }
+}
+#endif
+
 static int bcp(varp_t* vp)
 {
     lit_t xl;
@@ -6878,6 +7229,9 @@ static int bcp(varp_t* vp)
     int level_size;
     
     COUNT(vp, BCP_COUNTER);
+#ifdef PB_DEBUG
+    pb_debug_check(vp, "bcp");
+#endif
     if (vp->opt.qtype == q_fifo) {
 	while (vp->qhead < trail_top(vp)) {
 	    xl = neg_l(vp->bnd_map[vp->qhead++]);  // the literal made false
@@ -7875,6 +8229,328 @@ static cix_t add_clause_array(varp_t* vp, int si, lit_t* lit,
 }
 
 //
+// Pseudo-Boolean rules (pbrule_t): sum a_i*l_i >= c.
+//
+
+// The rule's slack from the values as they are
+static void pb_slack(varp_t* vp, pbrule_t* rp)
+{
+    uint32_t i;
+    uint64_t s = 0;
+    for (i = 0; i < rp->n; i++)
+	if (get_value(vp, rp->t[i].l) != I_FALSE)
+	    s += rp->t[i].a;
+    rp->slack = s;
+}
+
+// Store and watch the rule; its terms are normalised and sorted.
+// -1 out of memory.
+static int pb_install(varp_t* vp, pbrule_t* rp)
+{
+    uint32_t i;
+    rp->rix = dynvar_size(vp->rules);
+    if (dynvar_append(vp->rules, &rp) < 0)
+	return -1;
+    for (i = 0; i < rp->n; i++) {
+	if (pbwatch_push(vp, rp->t[i].l, rp, rp->t[i].a) < 0)
+	    return -1;
+    }
+    pb_slack(vp, rp);
+    return 0;
+}
+
+// What the rule says now: 0 a conflict (slack below c), else 1 with
+// the terms the slack cannot spare implied true at the current level
+static int pb_check(varp_t* vp, pbrule_t* rp)
+{
+    uint64_t room;
+    uint32_t j;
+    if (rp->slack < rp->c)
+	return 0;
+    room = rp->slack - rp->c;
+    for (j = 0; (j < rp->n) && (rp->t[j].a > room); j++) {
+	lit_t l = rp->t[j].l;
+	if (get_value(vp, l) == I_UNDEF)
+	    put_l(vp, l, I_TRUE, MAKE_PB_CIX(rp->rix), vp->level);
+    }
+    return 1;
+}
+
+// The rules of the original, watched and counted over the clone's
+// values (the bindings are copied before this)
+static int pb_clone(varp_t* vp, varp_t* vp0)
+{
+    size_t n = dynvar_size(vp0->rules);
+    size_t i;
+    for (i = 0; i < n; i++) {
+	pbrule_t* rp0 = vp0->rules[i];
+	pbrule_t* rp;
+	if (rp0 == NULL) {
+	    rp = NULL;
+	    if (dynvar_append(vp->rules, &rp) < 0)
+		return -1;
+	    continue;
+	}
+	rp = VARP_ALLOC(sizeof(pbrule_t) + rp0->n*sizeof(pbterm_t));
+	if (rp == NULL)
+	    return -1;
+	memcpy(rp, rp0, sizeof(pbrule_t) + rp0->n*sizeof(pbterm_t));
+	rp->conflict = 0;
+	if (pb_install(vp, rp) < 0)
+	    return -1;
+    }
+    return 0;
+}
+
+static int pb_cmp_var(const void* a, const void* b)
+{
+    lit_t la = ((const pbterm_t*)a)->l, lb = ((const pbterm_t*)b)->l;
+    return (INDEX(la) < INDEX(lb)) ? -1 : (INDEX(la) > INDEX(lb)) ? 1 : 0;
+}
+
+static int pb_cmp_coef(const void* a, const void* b)
+{
+    uint64_t aa = ((const pbterm_t*)a)->a, ab = ((const pbterm_t*)b)->a;
+    return (aa > ab) ? -1 : (aa < ab) ? 1 : 0;
+}
+
+//
+// add_rule(vp, [{A1,L1}, ..., {An,Ln}], C): sum Ai*Li >= C
+//
+// Any signs and any literal.  Normalised here: a negative coefficient
+// moves to the negated literal (a*l = a - a*!l), a literal with a
+// value at level 0 or a constant folds into the bound, a variable
+// twice is one term, a coefficient above the bound is the bound
+// (saturation).  Then true: the bound is at most 0, or the one term
+// left is bound true; false: the coefficients cannot reach it; a
+// clause when every coefficient is the bound (one true term is
+// enough) -- add_clause does it.  Else the rule is stored and checked:
+// {true, Rix}, or {false, Rix} when the values as they are violate it.
+//
+static ERL_NIF_TERM varp_add_rule(ErlNifEnv* env, int argc,
+				  const ERL_NIF_TERM argv[])
+{
+    UNUSED(argc);
+    varp_t* vp;
+    unsigned int n;
+    ERL_NIF_TERM list, head;
+    ErlNifSInt64 c;
+    pbterm_t* t;
+    uint32_t m = 0, i, j;
+    uint64_t sum;
+    pbrule_t* rp;
+    ERL_NIF_TERM ret;
+
+    if (!enif_get_resource(env, argv[0], varp_res, (void**) &vp))
+	return enif_make_badarg(env);
+    if (!enif_get_list_length(env, argv[1], &n))
+	return enif_make_badarg(env);
+    if (!enif_get_int64(env, argv[2], &c))
+	return enif_make_badarg(env);
+    if ((t = VARP_ALLOC((n+1)*sizeof(pbterm_t))) == NULL)
+	return enif_raise_exception(env, ATOM(memory_limit));
+
+    list = argv[1];
+    while (enif_get_list_cell(env, list, &head, &list)) {
+	int arity;
+	const ERL_NIF_TERM* elem;
+	ErlNifSInt64 a;
+	lit_t l;
+	if (!enif_get_tuple(env, head, &arity, &elem) || (arity != 2) ||
+	    !enif_get_int64(env, elem[0], &a) ||
+	    !vif_get_lit(env, vp, elem[1], &l)) {
+	    VARP_FREE(t);
+	    return enif_make_badarg(env);
+	}
+	if (a == 0)
+	    continue;
+	if (a < 0) {                     // a*l = a - a*!l
+	    a = -a;
+	    l = neg_l(l);
+	    c += a;
+	}
+	// coefficients to 2^62 and the bound within 2^62 either way:
+	// what is bigger is for the circuits (varp_linear falls back)
+	if ((a > (1LL << 62)) || (c > (1LL << 62)) || (c < -(1LL << 62))) {
+	    VARP_FREE(t);
+	    return enif_make_badarg(env);
+	}
+	if (l == LIT_TRUE) { c -= a; continue; }
+	if (l == LIT_FALSE) continue;
+	if (vp->var_lev[INDEX(l)].level == 0) {   // a fact
+	    ival_t v = get_value(vp, l);
+	    if (v == I_TRUE) { c -= a; continue; }
+	    if (v == I_FALSE) continue;
+	}
+	t[m].l = l;
+	t[m].a = (uint64_t) a;
+	m++;
+    }
+
+    // one term a variable
+    if (m > 1) {
+	qsort(t, m, sizeof(pbterm_t), pb_cmp_var);
+	j = 0;
+	for (i = 1; i < m; i++) {
+	    if (INDEX(t[i].l) != INDEX(t[j].l)) {
+		t[++j] = t[i];
+	    }
+	    else if (t[i].l == t[j].l) {
+		t[j].a += t[i].a;
+	    }
+	    else {                 // a*l + b*!l = min(a,b) + |a-b|*(the larger's)
+		uint64_t a = t[j].a, b = t[i].a;
+		if (a >= b) { t[j].a = a - b; c -= b; }
+		else { t[j].l = t[i].l; t[j].a = b - a; c -= a; }
+	    }
+	}
+	m = j + 1;
+	for (i = 0, j = 0; i < m; i++)        // a term with nothing left
+	    if (t[i].a > 0) t[j++] = t[i];
+	m = j;
+    }
+
+    if (c <= 0) {
+	VARP_FREE(t);
+	return enif_make_boolean(env, true);
+    }
+    sum = 0;
+    for (i = 0; i < m; i++) {
+	if (t[i].a > (uint64_t)c)
+	    t[i].a = (uint64_t)c;             // saturation
+	if (t[i].a > ((1ULL << 63) - sum)) {  // the sum must stay below 2^63
+	    VARP_FREE(t);
+	    return enif_make_badarg(env);
+	}
+	sum += t[i].a;
+    }
+    if (sum < (uint64_t)c) {
+	VARP_FREE(t);
+	return enif_make_boolean(env, false);
+    }
+    vp->caller_env = env;
+    if (m == 1) {                             // the term must be true
+	put_l(vp, t[0].l, I_TRUE, CLAUSE_NONE, 0);
+	VARP_FREE(t);
+	vp->caller_env = NULL;
+	return enif_make_boolean(env, true);
+    }
+    for (i = 0; (i < m) && (t[i].a == (uint64_t)c); i++)
+	;
+    if (i == m) {                             // a clause: one term is enough
+	cix_t cix;
+	dynvar_resize(vp->tlit, m);
+	for (i = 0; i < m; i++)
+	    vp->tlit[i] = t[i].l;
+	VARP_FREE(t);
+	if ((cix = add_clause_array(vp, DELTA, vp->tlit, m, true)) == CLAUSE_NONE)
+	    ret = enif_raise_exception(env, ATOM(memory_limit));
+	else if (cix == CLAUSE_TRUE)
+	    ret = enif_make_boolean(env, true);
+	else if (cix == CLAUSE_FALSE)
+	    ret = enif_make_boolean(env, false);
+	else {
+	    int r = clause_install(vp, get_clause(vp,cix));
+	    ret = (r < 0) ? enif_make_badarg(env)
+		: enif_make_tuple2(env, enif_make_boolean(env, r == 1),
+				   make_cix(env, cix));
+	}
+	vp->caller_env = NULL;
+	return ret;
+    }
+    qsort(t, m, sizeof(pbterm_t), pb_cmp_coef);
+    if ((rp = VARP_ALLOC(sizeof(pbrule_t) + m*sizeof(pbterm_t))) == NULL) {
+	VARP_FREE(t);
+	vp->caller_env = NULL;
+	return enif_raise_exception(env, ATOM(memory_limit));
+    }
+    rp->n = m;
+    rp->c = (uint64_t) c;
+    rp->conflict = 0;
+    memcpy(rp->t, t, m*sizeof(pbterm_t));
+    VARP_FREE(t);
+    if (pb_install(vp, rp) < 0) {
+	vp->caller_env = NULL;
+	return enif_raise_exception(env, ATOM(memory_limit));
+    }
+    ret = enif_make_tuple2(env, enif_make_boolean(env, pb_check(vp, rp)),
+			   enif_make_uint(env, rp->rix));
+    vp->caller_env = NULL;
+    return ret;
+}
+
+//
+// get_rule(vp, Rix) -> #{terms => [{A,L}], c => C, slack => S} | false
+//
+static ERL_NIF_TERM varp_get_rule(ErlNifEnv* env, int argc,
+				  const ERL_NIF_TERM argv[])
+{
+    UNUSED(argc);
+    varp_t* vp;
+    unsigned int rix;
+    pbrule_t* rp;
+    ERL_NIF_TERM list, map;
+    int i;
+
+    if (!enif_get_resource(env, argv[0], varp_res, (void**) &vp))
+	return enif_make_badarg(env);
+    if (!enif_get_uint(env, argv[1], &rix))
+	return enif_make_badarg(env);
+    if ((rp = get_rule(vp, rix)) == NULL)
+	return enif_make_boolean(env, false);
+    list = enif_make_list(env, 0);
+    for (i = (int)rp->n - 1; i >= 0; i--)
+	list = enif_make_list_cell(
+	    env, enif_make_tuple2(env, enif_make_uint64(env, rp->t[i].a),
+				  external_l(env, rp->t[i].l)), list);
+    map = enif_make_new_map(env);
+    enif_make_map_put(env, map, enif_make_atom(env, "terms"), list, &map);
+    enif_make_map_put(env, map, enif_make_atom(env, "c"),
+		      enif_make_uint64(env, rp->c), &map);
+    enif_make_map_put(env, map, enif_make_atom(env, "slack"),
+		      enif_make_uint64(env, rp->slack), &map);
+    return map;
+}
+
+//
+// del_rule(vp, Rix) -> true | false: unwatched and gone, its index a hole
+//
+static ERL_NIF_TERM varp_del_rule(ErlNifEnv* env, int argc,
+				  const ERL_NIF_TERM argv[])
+{
+    UNUSED(argc);
+    varp_t* vp;
+    unsigned int rix;
+    pbrule_t* rp;
+    uint32_t i;
+
+    if (!enif_get_resource(env, argv[0], varp_res, (void**) &vp))
+	return enif_make_badarg(env);
+    if (!enif_get_uint(env, argv[1], &rix))
+	return enif_make_badarg(env);
+    if ((rp = get_rule(vp, rix)) == NULL)
+	return enif_make_boolean(env, false);
+    for (i = 0; i < rp->n; i++)
+	pbwatch_remove(vp, rp, rp->t[i].l);
+    vp->rules[rix] = NULL;
+    VARP_FREE(rp);
+    return enif_make_boolean(env, true);
+}
+
+//
+// rule_count(vp) -> the next rule index (deleted ones leave holes)
+//
+static ERL_NIF_TERM varp_rule_count(ErlNifEnv* env, int argc,
+				    const ERL_NIF_TERM argv[])
+{
+    UNUSED(argc);
+    varp_t* vp;
+    if (!enif_get_resource(env, argv[0], varp_res, (void**) &vp))
+	return enif_make_badarg(env);
+    return enif_make_uint(env, (unsigned) dynvar_size(vp->rules));
+}
+
+//
 // add_clause(vp, [x1, ..., xn])
 // add_clause(vp, [x1, ..., xn], si)
 //
@@ -8182,7 +8858,7 @@ static ERL_NIF_TERM varp_conflict(ErlNifEnv* env, int argc,
 	cp = NULL;
     }
     else if (vif_get_cix(env, vp, argv[2], &cix)) {
-	if ((cp = get_clause(vp, cix)) == NULL) {
+	if ((cp = reason_clause(vp, cix, LIT_NONE)) == NULL) {
 	    // DBG1("get_clause: cix=%d\r\n", cix);
 	    return enif_raise_exception(env, ATOM(arg2));
 	}
@@ -8203,9 +8879,13 @@ static ERL_NIF_TERM varp_conflict(ErlNifEnv* env, int argc,
     level = vp->level;
     if (vp->opt.decay > 0.0)
 	vp->var_inc /= vp->opt.decay;
+#ifdef PB_DEBUG
+    pb_debug_check(vp, "conflict");
+#endif
 	
     if ((pos = vp->bnd[level].size) == 0) {
 	// DBG1("0:pos=%d\r\n", pos);
+	release_reason(cp);
 	return enif_make_undefined(env);  // No trail
     }
     // DBG1("0:pos=%d\r\n", pos);    
@@ -8241,6 +8921,7 @@ static ERL_NIF_TERM varp_conflict(ErlNifEnv* env, int argc,
 	// DBG1("2:pos'=%d\r\n", pos);
 	if (pos < 0) {
 	    unmark_all(vp);
+	    release_reason(cp);
 	    // DBG1("trail=NULL\r\n");
 	    return enif_raise_exception(env, ATOM(internal1));
 	}
@@ -8254,11 +8935,16 @@ static ERL_NIF_TERM varp_conflict(ErlNifEnv* env, int argc,
 	}
 	else {
 	    cix = vp->var_lev[INDEX(ul)].implication_clause;
-	    if ((cix == CLAUSE_NONE) || ((cp = get_clause(vp, cix)) == NULL)) {
+	    release_reason(cp);   // the reason just walked, if a rule's
+	    // a rule's reason is built for the literal it implied, the
+	    // one on the trail here
+	    if ((cix == CLAUSE_NONE) ||
+		((cp = reason_clause(vp, cix, trail_vec[pos])) == NULL)) {
 		unmark_all(vp);
 		return enif_raise_exception(env, ATOM(internal2));
 	    }
-	    cp->stamp = vp->counter[BCP_COUNTER]; // timestamp clause
+	    if (!cp->pbtmp)
+		cp->stamp = vp->counter[BCP_COUNTER]; // timestamp clause
 	    lit = cp->lit;
 	    len = cp->size;
 	    clr_marks(vp, ul, VAR_MARK0);
@@ -8269,6 +8955,8 @@ static ERL_NIF_TERM varp_conflict(ErlNifEnv* env, int argc,
 
 make_clause:
     unmark_all(vp);
+    release_reason(cp);
+    cp = NULL;
     // printf("tlit.size = %ld\r\n", dynvar_size(vp->tlit));
     size = norm_clause_array(vp, vp->tlit, dynvar_size(vp->tlit), false);
     // printf("size = %ld\r\n", size);
@@ -8758,6 +9446,18 @@ static ERL_NIF_TERM varp_get_clause(ErlNifEnv* env, int argc,
 	}
     }
 
+    if (IS_PB_CIX(cix)) {
+	// a rule as a reason: its sum's literals; what is false among
+	// them is the reason (pb_reason), the whole is weak but sound
+	pbrule_t* rp = get_rule(vp, PB_RIX(cix));
+	ERL_NIF_TERM list = enif_make_list(env, 0);
+	int i;
+	if (rp == NULL)
+	    return enif_make_badarg(env);
+	for (i = (int)rp->n - 1; i >= 0; i--)
+	    list = enif_make_list_cell(env, external_l(env, rp->t[i].l), list);
+	return list;
+    }
     if ((cp = get_clause(vp, cix)) == NULL)
 	return enif_make_badarg(env);
 

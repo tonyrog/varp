@@ -388,7 +388,8 @@ istep(K, KMin, KMax, Step, Trace, Print, Info, Kind, BjParam, GOpts, Bs) ->
 	    Vp = Bs1#bs.vp,
 	    Prop = varp_system:step_property(Info, Kind, K, KMin),
 	    Mark = {varp_nif:clauseset_size(Vp, ?DELTA),
-		    varp:get_number_of_variables(Vp)},
+		    varp:get_number_of_variables(Vp),
+		    varp_nif:rule_count(Vp)},
 	    {{bool,A}, Bs3} = varp_formula:build(Prop, Bs1),
 	    Xref = varp_nif:getopt(Vp, xref),
 	    T0 = erlang:monotonic_time(),
@@ -508,15 +509,17 @@ assert_formula(F, Bs) ->
 %% bound at the top level.
 retire(_Bs, A, _Mark, _GOpts) when is_boolean(A) ->
     ok;
-retire(Bs, A, {ClauseMark, VarMark}, GOpts) ->
+retire(Bs, A, {ClauseMark, VarMark, RuleMark}, GOpts) ->
     Vp = Bs#bs.vp,
     varp_nif:pop(Vp, ?TOP_LEVEL),
-    %% The property's own clauses go, and the variables it created are
-    %% bound: left free they would be decided by every later search
-    %% and multiply the models by 2^n.
+    %% The property's own clauses and rules go, and the variables it
+    %% created are bound: left free they would be decided by every
+    %% later search and multiply the models by 2^n.
     varp_nif:clauseset_offset(Vp, ?DELTA, ClauseMark),
     del_clauses(Vp, varp_nif:clauseset_first(Vp, ?DELTA)),
     varp_nif:clauseset_offset(Vp, ?DELTA, 0),
+    lists:foreach(fun(I) -> varp_nif:del_rule(Vp, I) end,
+		  lists:seq(RuleMark, varp_nif:rule_count(Vp) - 1)),
     lists:foreach(
       fun(I) ->
 	      case varp_nif:value(Vp, I) of

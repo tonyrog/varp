@@ -308,7 +308,7 @@ const_divide_test() ->
 %% layer redoes the operation on the raw integers)
 pb_print_test() ->
     Lines = fun(Text) ->
-		    Out = varp_tc:capture(fun() -> varp_tc:run(Text, [{satisfy,[]}], #{pb => print}) end),
+		    Out = varp_tc:capture(fun() -> varp_tc:run(Text, [{satisfy,[]}], #{pb => print, ops => builtin}) end),
 		    [L || L <- string:split(lists:flatten(Out), "\n", all), lists:prefix("pb: ", L)]
 	    end,
     D = "declare X:32/fixpoint, Y:32/fixpoint; ",
@@ -344,6 +344,8 @@ pb_ops_test_() ->
 	       "declare X:8/fixpoint(4), Y:8/fixpoint(4); Y == X * 0.5 + 1.0",
 	       "declare X:8/fixpoint(4), Y:8/fixpoint(4); Y > X - 0.5 && Y < X + 0.5",
 	       "declare X:4, Y:8/fixpoint(4); Y == X + 0.5",
+	       "declare X:4, Y:8/fixpoint(4); Y == X + 0.5 && Y > 2",
+	       "declare X:8/fixpoint(4), Y:8/fixpoint(4); X + 0.25 >= Y - 0.75 && X != Y + 0.5",
 	       "declare X:8/fixpoint(4), I:5/signed; I == floor(X + 0.5)",
 	       "declare X:8/fixpoint(4), Y:8/fixpoint(4); Y == wrap(X + 7.0, 8/fixpoint(4))"]]
      ++ [{"fewer variables", fun() ->

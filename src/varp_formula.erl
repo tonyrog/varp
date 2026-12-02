@@ -1217,10 +1217,16 @@ bld_(X,{lop,Op,A,{p,F,[E]}}, Bs) when (Op =:= 'eq' orelse Op =:= 'neq'),
 bld_(X,{lop,Op,A={p,F,[_]},B}, Bs) when (Op =:= 'eq' orelse Op =:= 'neq'),
 				      ?is_typed_by_target(F) ->
     bld(X,{lop,Op,B,A}, Bs);
-%% --ops pb: a maximal linear subterm is one column tree
+%% --ops pb: a maximal linear subterm is one column tree, a comparison
+%% of two linear sides one rule (the sign of their difference)
 bld_(X,T={lop,Op,_A,_B}, Bs) when ?pb_ops(Bs), (Op =:= 'add' orelse Op =:= 'sub' orelse
 					     Op =:= 'mul' orelse Op =:= 'shl') ->
     bld_linear(X, T, Bs);
+bld_(X,{lop,Op,A,B}, Bs) when ?pb_ops(Bs), ?is_compare_op(Op), Op =/= '=' ->
+    case varp_linear:linear_compare(X, Op, A, B, Bs) of
+	{value, V, Bs1} when V =:= X -> {V, Bs1};
+	{value, V, Bs1} -> set(X, V, Bs1)
+    end;
 bld_(X,_Bld={lop,Op,A,B}, Bs) ->
     bld_lop2(X, Op, A, B, Bs);
 bld_(X,_Bld={lop,ite,C,T,E}, Bs) ->
@@ -2487,29 +2493,37 @@ join_vector([]) ->
 %% --ops pb (varp_linear): the body of a define call with the meta
 %% bindings of its arguments, so a linear body joins the caller's sum;
 %% false for a declared variable, a builtin or anything else
-expand_define(V, Bs) when is_binary(V) -> expand_define_(V, Bs);
+%% (a bare name is a variable or a meta constant, bld/2 knows which;
+%% expand_meta on it would read it as a meta variable and fail)
 expand_define(V={p,_,_}, Bs) -> expand_define_(V, Bs);
 expand_define(_V, _Bs) -> false.
 
-expand_define_(V, Bs) ->
-    W = expand_meta(V, Bs),
-    case find_var(W, Bs) of
-	error ->
-	    case W of
-		{p,P,Rs} when is_binary(P) ->
-		    case builtin_function(P, length(Rs)) of
-			true -> false;
-			false ->
-			    case match_def(P, Rs, Bs#bs.defs) of
-				false -> false;
-				{Bnd,Def} ->
-				    {ok, Def, maps:merge(Bs#bs.meta, maps:from_list(Bnd))}
-			    end
-		    end;
-		_ -> false
-	    end;
-	_ -> false
-    end.
+expand_define_(V={p,P,As}, Bs) when is_binary(P) ->
+    %% a builtin's arguments are formulas, not meta values: max(X + 1, 7)
+    case builtin_function(P, length(As)) of
+	true -> false;
+	false ->
+	    try expand_meta(V, Bs) of
+		W ->
+		    case find_var(W, Bs) of
+			error ->
+			    case W of
+				{p,P1,Rs} when is_binary(P1) ->
+				    case match_def(P1, Rs, Bs#bs.defs) of
+					false -> false;
+					{Bnd,Def} ->
+					    {ok, Def, maps:merge(Bs#bs.meta, maps:from_list(Bnd))}
+				    end;
+				_ -> false
+			    end;
+			_ -> false
+		    end
+	    catch
+		_:_ -> false     %% an argument that is no meta value: a variable
+	    end
+    end;
+expand_define_(_V, _Bs) ->
+    false.
 
 %% the sharing table (see bld/3) for a term built outside bld
 shared(T, Bs) ->

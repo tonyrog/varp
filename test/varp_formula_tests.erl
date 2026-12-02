@@ -760,7 +760,8 @@ const_divide_test() ->
 
 %% --pb print: the PB rule a linear comparison would be, printed
 pb_lines(Text) ->
-    Out = varp_tc:capture(fun() -> varp_tc:run(Text, [{satisfy,[]}], #{pb => print}) end),
+    %% the printout of the builtin build (pb mode prints its own rules)
+    Out = varp_tc:capture(fun() -> varp_tc:run(Text, [{satisfy,[]}], #{pb => print, ops => builtin}) end),
     [L || L <- string:split(lists:flatten(Out), "\n", all), lists:prefix("pb: ", L)].
 
 pb_print_test() ->
@@ -806,6 +807,26 @@ pb_print_test() ->
 
 %% --ops pb: every linear expression is one column tree; the models
 %% are those of the builtin encoders, the clauses fewer
+%% --ops pb: a comparison is a rule in the solver (varp_nif:add_rule),
+%% no clauses of its own; --rules false builds the sign tree instead;
+%% both give the builtin encoder's models
+pb_rules_test_() ->
+    Rules = fun(F) ->
+		    {_, _, Bs} = varp_tc:run(F, [{satisfy, []}], #{ops => pb}),
+		    {varp_nif:rule_count(Bs#bs.vp), varp_nif:clauseset_size(Bs#bs.vp, 0)}
+	    end,
+    Tree = fun(F) -> ?_assertEqual(varp_tc:models(F),
+				   varp_tc:models(F, #{ops => pb, rules => false})) end,
+    {timeout, 300,
+     [?_assertMatch({N, 0} when N >= 1, Rules("declare X:8, Y:8; X < Y")),
+      ?_assertMatch({N, _} when N >= 4, Rules("declare X:6, Y:6, Z:6; X <= Y && 3*Y + 2 > Z")),
+      %% an equality is no rule: the tree propagates it, two bounds do not
+      ?_assertMatch({0, _}, Rules("declare X:6, Y:6; 3*X + 2 == Y"))
+      | [{F, Tree(F)} || F <- ["declare X:4, Y:4; X - Y >= 3",
+			       "declare X:5, Y:5; X != Y + 1",
+			       "declare X:4, Y:4, Z:4; (X > Y) == (Y > Z)",
+			       "declare A:1, B:1, C:1, D:1; 2*A + 2*B + C + D >= 3"]]]}.
+
 pb_ops_test_() ->
     Same = fun(F) -> ?_assertEqual(varp_tc:models(F), varp_tc:models(F, #{ops => pb})) end,
     {timeout, 300,
@@ -821,6 +842,9 @@ pb_ops_test_() ->
 	       "declare X:4, Y:4, Z:4; Z = X + Y;",
 	       "declare A, B, X:3; X == A + B + 1",
 	       "declare X:4, Y:4; (X + 1 > Y) && (Y - X <= 2)",
+	       "declare X:4, Y:4, Z:4; X + Y >= Z + 3 && X + Y != 2*Z",
+	       "declare X:4, Y:4; X >= Y + 20 || 2*X == 3",
+	       "declare X:4, Y:4, Z:6; Z == (X > Y + 1 ? X : Y)",
 	       "declare X:4, Y:4, C; Y == (C ? X + 1 : X - 1)",
 	       "declare X:4, Y:4; Y == max(X + 1, 7 - X)",
 	       "declare X(i):3, Y:6; Y == [SUM i=1..3] X(i) && X(1) + X(2) >= 3",

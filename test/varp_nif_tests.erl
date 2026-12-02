@@ -128,3 +128,53 @@ clone_solve_test_() ->
 	     {continue, [Model], _} = varp_tc:quiet(fun() -> varp_backjump:run(Bs, Param) end),
 	     [?assertEqual({continue, [Model]}, {R, Ms}) || {R, Ms, _} <- Clones]
      end}.
+
+%% A pseudo-Boolean rule (sum a_i*l_i >= c): propagation, a conflict the
+%% analysis learns from, the slack back on pop, the degenerate forms,
+%% deletion and the clone's copy
+rule_test() ->
+    Vp = varp_nif:new(#{}),
+    [A, B, C, D] = [varp_nif:add_variable(Vp) || _ <- [1, 2, 3, 4]],
+    ?assertEqual({true, 0}, varp_nif:add_rule(Vp, [{2, A}, {2, B}, {1, C}], 3)),
+    ?assertMatch(#{c := 3, slack := 5, terms := [{2, _}, {2, _}, {1, _}]},
+		 varp_nif:get_rule(Vp, 0)),
+    %% B false: 2A + C >= 3 needs both
+    varp_nif:push(Vp),
+    ?assert(varp_nif:decide(Vp, -B)),
+    ?assertEqual(true, varp_nif:bcp(Vp)),
+    ?assertEqual({true, true}, {varp_nif:value(Vp, A), varp_nif:value(Vp, C)}),
+    ?assertEqual(3, maps:get(slack, varp_nif:get_rule(Vp, 0))),
+    varp_nif:pop(Vp),
+    ?assertEqual(undefined, varp_nif:value(Vp, A)),
+    ?assertEqual(5, maps:get(slack, varp_nif:get_rule(Vp, 0))),
+    %% D -> !A and !B: the rule conflicts, the analysis learns !D
+    {true, _} = varp_nif:add_clause(Vp, [-D, -B]),
+    {true, _} = varp_nif:add_clause(Vp, [-D, -A]),
+    varp_nif:push(Vp),
+    ?assert(varp_nif:decide(Vp, D)),
+    ?assertEqual(false, varp_nif:bcp(Vp)),
+    CC = varp_nif:conflicting_clause(Vp, 0),
+    ?assertEqual([A, B, C], lists:sort(varp_nif:get_clause(Vp, CC))),
+    L = varp_nif:conflict(Vp, 0, CC),
+    ?assertEqual([-D], varp_nif:get_clause(Vp, L)),
+    varp_nif:pop(Vp),
+    ?assertEqual(5, maps:get(slack, varp_nif:get_rule(Vp, 0))),
+    %% the forms that are no rule: a clause, a unit, true, false
+    ?assertMatch({true, _}, varp_nif:add_rule(Vp, [{1, A}, {1, B}], 1)),
+    %% 3C + D >= 3 is a rule (D alone is not enough) that implies C at once
+    ?assertMatch({true, _}, varp_nif:add_rule(Vp, [{3, C}, {1, D}], 3)),
+    ?assertEqual(true, varp_nif:value(Vp, C)),
+    ?assertEqual(true, varp_nif:add_rule(Vp, [{2, C}, {1, D}], 2)),  %% C is a fact: true
+    ?assertEqual(true, varp_nif:add_rule(Vp, [{1, A}], 0)),
+    ?assertEqual(false, varp_nif:add_rule(Vp, [{1, A}, {1, B}], 3)),
+    %% -2A + 3B >= 1 is 2!A + 3B >= 3, and B is a fact at once
+    {true, R} = varp_nif:add_rule(Vp, [{-2, A}, {3, B}], 1),
+    ?assertMatch(#{c := 3, terms := [{3, _}, {2, _}]}, varp_nif:get_rule(Vp, R)),
+    ?assertEqual(true, varp_nif:value(Vp, B)),
+    ?assertEqual(3, varp_nif:rule_count(Vp)),
+    ?assert(varp_nif:del_rule(Vp, 0)),
+    ?assertEqual(false, varp_nif:get_rule(Vp, 0)),
+    ?assertEqual(false, varp_nif:del_rule(Vp, 0)),
+    W = varp_nif:clone(Vp, #{}),
+    ?assertEqual(3, varp_nif:rule_count(W)),
+    ?assertEqual(varp_nif:get_rule(Vp, R), varp_nif:get_rule(W, R)).
