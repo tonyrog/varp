@@ -142,6 +142,9 @@ search. Follow one with `bt` or `bj`:
     --method <how>             collect|count                       (collect)
     --timeout, -t <seconds>    float|infinity                      (infinity)
     --log <level>              debug|info|...|none                 (none)
+    --remote <host[:port]>     run the rest of the command line on a varp
+                               server there and print what it prints
+    --server, --port <n>       be such a server                    (4242)
     --undeclared <when>        none|typo|once|all                  (typo)
     --icase, -i <bool>         case insensitive keywords/variables (false)
     --gui <bool>               start the GUI                       (false)
@@ -167,6 +170,9 @@ Encoding and search behaviour:
                                         tree each (pb)                (builtin)
     --rules <bool>                      under --ops pb, a comparison is a rule
                                         in the solver, not a sign tree (true)
+    --eq rule|tree|channel              under --ops pb, an equality is a rule
+                                        with the column propagator, a tree of
+                                        clauses, or both              (rule)
     --locals <bool>                     show circuit locals in models (false)
     --assoc left|right|balanced|none    how all/any are built     (none)
     --carry, --borrow, --overflow       true|false|ignore         (ignore)
@@ -287,13 +293,21 @@ conflict analysis when it is part of one, with no clauses of its own;
 comparator was 51 and 112, `X - Y >= 3` over 4 bits 9 and none where
 it was 39 and 95.  A comparison is reified, `b <-> sum >= c`, as two
 rules with `b` weighted so the false side lets the sum go.  An
-equality or `!=` is not a rule: two bounds over the bits of a number
-propagate next to nothing until most bits are decided, so it stays
-the sign tree, as does a sum too wide for a rule (coefficients past
-2^62) and everything under `--rules false`: the difference as one
-column tree when an estimate says that is smaller than two trees and a
-comparator (`Y > X - 0.5` in fixed point: 832 to 666 clauses), and
-nothing at all when the widths decide it (`X + Y >= 0` over unsigned).
+equality or `!=` is one rule of its own, `b <-> sum = c`, with the
+column propagator (`--eq rule`): the terms sit in the columns of the
+bits of their coefficients and a sweep up and down the columns with
+carry intervals propagates the bits as an adder would and the bounds
+as a rule would, in one object without carry variables; two `>=`
+rules instead would propagate next to nothing until most bits are
+decided.  `--eq tree` builds the equality as its column tree of
+clauses, `--eq channel` the tree and two bounding rules on the same
+literals (`e -> sum >= c`, `e -> sum <= c`); on the candyspeak pilot
+channel is the fastest of the three today.  A sum too wide for a
+rule (coefficients past 2^62) and everything under `--rules false`
+goes to the trees: the difference as one column tree when an estimate
+says that is smaller than two trees and a comparator (`Y > X - 0.5` in
+fixed point: 832 to 666 clauses), and nothing at all when the widths
+decide it (`X + Y >= 0` over unsigned).
 The adder status options
 `--carry`, `--borrow` and `--overflow` have no adder to act on under
 `--ops pb`, so they do nothing there.
@@ -314,6 +328,25 @@ bounds of its variables when it can be (`X + Y >= 0` over unsigned is
 `true`).  `--pb guard` also prints the reification as the guarded rules a
 backend would lay down, `S + M*!b >= C` with the big M from the bounds.
 This is the normal form a PB backend would get; see doc/PB.md.
+
+### Remote runs
+
+A varp on another machine runs the command line for you:
+
+    varp --server --port 4242            # on the big machine
+    varp --remote prover:4242 --ops pb bmc --property pilot_reach pilot.varp
+
+The client takes `--remote` out, sends the rest of the arguments and
+the files among them as JSON (`POST /varp/run`), and prints what the
+server prints as it is printed, with the same exit code; files the run
+writes on the server (a proof under `--proof-output`) are written where
+the client stands, never over a file that exists.  Every connection is
+a run of its own, so runs are concurrent.  The server is plain http
+over [rester](https://github.com/tonyrog/rester) (found beside varp or
+on the code path) and knows nothing of users: authentication, keys and
+quotas belong to the proxy in front of it.  `GET /varp` answers with
+the version, a liveness check.  Standard input is not forwarded, a
+formula has to be a file or `-f`.
 
 ### Fixed point
 

@@ -267,6 +267,7 @@ static void varp_unload(ErlNifEnv* env, void* priv_data);
     NIF( "undo",                1,  varp_undo ) \
     NIF( "undo",                2,  varp_undo ) \
     NIF( "add_rule",            3,  varp_add_rule ) \
+    NIF( "add_eq_rule",         4,  varp_add_eq_rule ) \
     NIF( "get_rule",            2,  varp_get_rule ) \
     NIF( "del_rule",            2,  varp_del_rule ) \
     NIF( "rule_count",          1,  varp_rule_count ) \
@@ -463,6 +464,12 @@ typedef struct _pbwatch_t
     uint64_t a;
 } pbwatch_t;
 
+// An equality watches both ways: an entry whose coefficient has bit 63
+// set sits on the negation of its term, the event is the term made
+// true; a == 0 (bit 63 or not) is the guard of an equality.
+#define PBW_TRUE  (1ULL << 63)
+#define PBW_A(a)  ((a) & ~PBW_TRUE)
+
 typedef struct _literal_t
 {
     watch_t* ws;               // clauses watching this literal
@@ -582,6 +589,21 @@ typedef struct _pbterm_t
     uint64_t a;             // at most 2^62, the sum of them below 2^63
 } pbterm_t;
 
+// An equality, sum a_i*l_i = c guarded by g (g <-> the sum is c), is
+// the same object with eq set and the column propagator of doc/PB.md:
+// column j holds the terms whose coefficient has bit j, counted as
+// true and undecided, and a sweep up and down the columns with carry
+// intervals gives the adder's bit propagation and the bounds in one.
+typedef struct _pbcol_t
+{
+    uint32_t ntrue;          // terms true in the column
+    uint32_t nundef;         // terms undecided in the column
+    uint32_t off;            // first index in cterm
+    uint32_t cnt;            // number of terms in the column
+} pbcol_t;
+
+#define PB_MAX_COL 64
+
 typedef struct _pbrule_t
 {
     uint32_t rix;            // index in vp->rules
@@ -590,7 +612,14 @@ typedef struct _pbrule_t
     uint64_t slack;          // sum of a over the terms not false
     struct {
 	unsigned conflict:1; // in conflicting_clauses
+	unsigned eq:1;       // sum a_i*l_i = c, guarded by g
     };
+    lit_t     g;             // eq: the guard, LIT_TRUE for an assertion
+    uint32_t  ncol;          // eq: the columns of the sum, 0..ncol-1
+    uint32_t  nundef;        // eq: terms undecided
+    uint64_t  sum;           // eq: sum of a over the terms true
+    pbcol_t*  col;           // eq: ncol columns
+    uint32_t* cterm;         // eq: term indexes grouped by column
     pbterm_t t[];
 } pbrule_t;
 
@@ -802,6 +831,11 @@ typedef struct _varp_t {
 
 static clause_t* clause_dyn_alloc(varp_t* vp, size_t size);
 static int pb_clone(varp_t* vp, varp_t* vp0);
+static void pb_free(pbrule_t* rp);
+static int pb_subst(varp_t* vp, lit_t xl, lit_t yl);
+static int pb_eq_sweep(pbrule_t* rp, const uint32_t* T, const uint32_t* U, int down, ival_t* pin);
+static void pb_merge(pbterm_t* t, uint32_t* mp, int64_t* cp);
+static int pb_cmp_coef(const void* a, const void* b);
 
 #define LL_TRUE(vp)    (&(vp)->constant.lit[LIT_POS])
 #define LL_FALSE(vp)   (&(vp)->constant.lit[LIT_NEG])
@@ -2787,21 +2821,100 @@ static inline pbrule_t* get_rule(varp_t* vp, uint32_t rix)
     return (rix < dynvar_size(vp->rules)) ? vp->rules[rix] : NULL;
 }
 
-// xl was made true: the rules whose sum has its negation lose it
+// the counters of an equality for a term of coefficient a made true
+// or false (set), and back (unset)
+static inline void pb_eq_set_true(pbrule_t* rp, uint64_t a)
+{
+    uint64_t m = a;
+    rp->sum += a;
+    rp->nundef--;
+    while (m) {
+	int j = __builtin_ctzll(m);
+	m &= m - 1;
+	rp->col[j].ntrue++;
+	rp->col[j].nundef--;
+    }
+}
+
+static inline void pb_eq_unset_true(pbrule_t* rp, uint64_t a)
+{
+    uint64_t m = a;
+    rp->sum -= a;
+    rp->nundef++;
+    while (m) {
+	int j = __builtin_ctzll(m);
+	m &= m - 1;
+	rp->col[j].ntrue--;
+	rp->col[j].nundef++;
+    }
+}
+
+static inline void pb_eq_set_false(pbrule_t* rp, uint64_t a)
+{
+    uint64_t m = a;
+    rp->slack -= a;
+    rp->nundef--;
+    while (m) {
+	int j = __builtin_ctzll(m);
+	m &= m - 1;
+	rp->col[j].nundef--;
+    }
+}
+
+static inline void pb_eq_unset_false(pbrule_t* rp, uint64_t a)
+{
+    uint64_t m = a;
+    rp->slack += a;
+    rp->nundef++;
+    while (m) {
+	int j = __builtin_ctzll(m);
+	m &= m - 1;
+	rp->col[j].nundef++;
+    }
+}
+
+// xl was made true: the rules whose sum has its negation lose it; an
+// equality watching xl itself (PBW_TRUE) gains a true term
 static inline void pb_assign(varp_t* vp, lit_t xl)
 {
     literal_t* lp = l2ll(vp, neg_l(xl));
     uint32_t i;
-    for (i = 0; i < lp->npws; i++)
-	lp->pws[i].rp->slack -= lp->pws[i].a;
+    for (i = 0; i < lp->npws; i++) {
+	pbrule_t* rp = lp->pws[i].rp;
+	uint64_t a = lp->pws[i].a;
+	if (!rp->eq)
+	    rp->slack -= a;
+	else if (a & PBW_TRUE) {
+	    if (PBW_A(a)) pb_eq_set_true(rp, PBW_A(a));
+	}
+	else if (a)
+	    pb_eq_set_false(rp, a);
+    }
 }
 
 static inline void pb_unassign(varp_t* vp, lit_t xl)
 {
     literal_t* lp = l2ll(vp, neg_l(xl));
     uint32_t i;
-    for (i = 0; i < lp->npws; i++)
-	lp->pws[i].rp->slack += lp->pws[i].a;
+    for (i = 0; i < lp->npws; i++) {
+	pbrule_t* rp = lp->pws[i].rp;
+	uint64_t a = lp->pws[i].a;
+	if (!rp->eq)
+	    rp->slack += a;
+	else if (a & PBW_TRUE) {
+	    if (PBW_A(a)) pb_eq_unset_true(rp, PBW_A(a));
+	}
+	else if (a)
+	    pb_eq_unset_false(rp, a);
+    }
+}
+
+// the guard's value, a constant guard included
+static inline ival_t pb_guard(varp_t* vp, pbrule_t* rp)
+{
+    if (rp->g == LIT_TRUE) return I_TRUE;
+    if (rp->g == LIT_FALSE) return I_FALSE;
+    return get_value(vp, rp->g);
 }
 
 static int pbwatch_push(varp_t* vp, lit_t xl, pbrule_t* rp, uint64_t a)
@@ -2839,6 +2952,145 @@ static void pbwatch_remove(varp_t* vp, pbrule_t* rp, lit_t xl)
 // on the trail, so one made false after it is not blamed.  As a
 // clause every literal but forl is false, which is what the analysis
 // expects of a reason.
+//
+// For an equality every decided term counts, true ones as their
+// negation, and the guard as it is (the term forced by a sweep had
+// the guard true, the last term kept off c had it false, the guard
+// itself was forced by the terms); the variable explained is left out.
+//
+// The reason of an equality, into plit: the decided terms the
+// deduction needs, true ones negated, with the guard as it was, and
+// the literal explained first.  Which terms are needed is found by
+// sweeping again over a subset: the terms decided before forl on the
+// trail, less the columns whose decided terms can be left out with
+// the deduction standing -- for `X == C` a mismatch is then the one
+// bit, as the tree's gate would say, where every decided bit would
+// be sound but long.  What the deduction was: the sum cannot be c (a
+// conflict, or the guard made false), the sum is c (every term
+// decided, the guard made true: all of them), a term pinned by the
+// sweep down (the guard true), or the last term kept off c (the guard
+// false: all the others).
+static int pb_eq_reason(varp_t* vp, pbrule_t* rp, lit_t forl, uint32_t tpos)
+{
+    uint32_t n = rp->n, ncol = rp->ncol;
+    uint32_t T[PB_MAX_COL], U[PB_MAX_COL];
+    ival_t pin[PB_MAX_COL];
+    uint8_t* use;                        // 1: a decided term in the reason
+    uint32_t i, j, k;
+    int forg = (forl != LIT_NONE) && (rp->g != LIT_TRUE) && (rp->g != LIT_FALSE)
+	&& (L_VAR(forl) == L_VAR(rp->g));
+    ival_t gv = pb_guard(vp, rp);
+    int target;                          // 0: infeasible, 1: pinned column, 2: all
+    uint32_t pcol = 0;
+    ival_t pval = I_UNDEF;
+
+    if ((use = VARP_ALLOC(n)) == NULL)
+	return 0;
+    for (i = 0; i < n; i++) {
+	lit_t l = rp->t[i].l;
+	ival_t v = get_value(vp, l);
+	use[i] = (v != I_UNDEF) &&
+	    !((forl != LIT_NONE) && (L_VAR(l) == L_VAR(forl))) &&
+	    (vp->var_lev[INDEX(l)].tpos < tpos);
+    }
+    if (forl == LIT_NONE)                            // a conflict
+	target = (gv == I_FALSE) ? 2 : 0;
+    else if (forg)
+	target = (get_value(vp, rp->g) == I_FALSE) ? 0 : 2;
+    else if (gv == I_FALSE)
+	target = 2;
+    else
+	target = 1;
+
+    if (target != 2) {
+	// the counts over the terms in use
+	for (j = 0; j < ncol; j++) { T[j] = 0; U[j] = rp->col[j].cnt; }
+	for (i = 0; i < n; i++) {
+	    if (use[i] && (get_value(vp, rp->t[i].l) == I_TRUE)) {
+		uint64_t m = rp->t[i].a;
+		while (m) { j = __builtin_ctzll(m); m &= m - 1; T[j]++; U[j]--; }
+	    }
+	    else if (use[i]) {
+		uint64_t m = rp->t[i].a;
+		while (m) { j = __builtin_ctzll(m); m &= m - 1; U[j]--; }
+	    }
+	}
+	if (target == 1) {
+	    // the column that pinned forl to its value
+	    ival_t fv = get_value(vp, forl);
+	    uint64_t m = 0;
+	    for (i = 0; i < n; i++)
+		if (L_VAR(rp->t[i].l) == L_VAR(forl)) {
+		    m = rp->t[i].a;
+		    pval = (rp->t[i].l == forl) ? fv : ((fv == I_TRUE) ? I_FALSE : I_TRUE);
+		    break;
+		}
+	    if (!pb_eq_sweep(rp, T, U, 1, pin))
+		target = 2;                          // should not be; keep all
+	    else {
+		int found = 0;
+		while (m) {
+		    j = __builtin_ctzll(m); m &= m - 1;
+		    if (pin[j] == pval) { pcol = j; found = 1; break; }
+		}
+		if (!found) target = 2;
+	    }
+	}
+	else if (pb_eq_sweep(rp, T, U, 0, pin))
+	    target = 2;                              // should not be; keep all
+    }
+    if (target != 2) {
+	// leave out the columns that do not matter, one at a time
+	for (j = 0; j < ncol; j++) {
+	    uint32_t off = rp->col[j].off, cnt = rp->col[j].cnt;
+	    uint32_t T2[PB_MAX_COL], U2[PB_MAX_COL];
+	    int keep;
+	    if ((target == 1) && (j == pcol)) continue;
+	    memcpy(T2, T, ncol*sizeof(uint32_t));
+	    memcpy(U2, U, ncol*sizeof(uint32_t));
+	    for (k = off; k < off + cnt; k++) {
+		i = rp->cterm[k];
+		if (use[i]) {
+		    uint64_t m = rp->t[i].a;
+		    int tr = (get_value(vp, rp->t[i].l) == I_TRUE);
+		    while (m) {
+			uint32_t jj = __builtin_ctzll(m); m &= m - 1;
+			if (tr) T2[jj]--;
+			U2[jj]++;
+		    }
+		}
+	    }
+	    if (target == 0)
+		keep = pb_eq_sweep(rp, T2, U2, 0, pin);   // feasible now: needed
+	    else
+		keep = !pb_eq_sweep(rp, T2, U2, 1, pin) || (pin[pcol] != pval);
+	    if (!keep) {
+		for (k = off; k < off + cnt; k++) use[rp->cterm[k]] = 0;
+		memcpy(T, T2, ncol*sizeof(uint32_t));
+		memcpy(U, U2, ncol*sizeof(uint32_t));
+	    }
+	}
+    }
+    dynvar_resize(vp->plit, 0);
+    if (forl != LIT_NONE)
+	dynvar_append(vp->plit, &forl);
+    if ((rp->g != LIT_TRUE) && (rp->g != LIT_FALSE) && !forg) {
+	if ((gv != I_UNDEF) && (vp->var_lev[INDEX(rp->g)].tpos < tpos)) {
+	    lit_t gl = (gv == I_TRUE) ? neg_l(rp->g) : rp->g;
+	    dynvar_append(vp->plit, &gl);
+	}
+    }
+    for (i = 0; i < n; i++) {
+	if (use[i]) {
+	    lit_t l = rp->t[i].l;
+	    if (get_value(vp, l) == I_TRUE) l = neg_l(l);
+	    dynvar_append(vp->plit, &l);
+	}
+    }
+    VARP_FREE(use);
+    return (int) dynvar_size(vp->plit);
+}
+
 static int pb_reason(varp_t* vp, pbrule_t* rp, lit_t forl)
 {
     uint32_t i;
@@ -2848,6 +3100,8 @@ static int pb_reason(varp_t* vp, pbrule_t* rp, lit_t forl)
     dynvar_resize(vp->plit, 0);
     if (forl != LIT_NONE)
 	dynvar_append(vp->plit, &forl);
+    if (rp->eq)
+	return pb_eq_reason(vp, rp, forl, tpos);
     for (i = 0; i < rp->n; i++) {
 	lit_t l = rp->t[i].l;
 	if ((get_value(vp, l) == I_FALSE) &&
@@ -3702,7 +3956,7 @@ static void cleanup(varp_t* vp)
 	dynarray_destroy(vp, vp->var_map[i]->lit[1].sref);	
     }
     for (i = 0; i < (int)dynvar_size(vp->rules); i++) {
-	if (vp->rules[i] != NULL) VARP_FREE(vp->rules[i]);
+	if (vp->rules[i] != NULL) pb_free(vp->rules[i]);
     }
     dynvar_clear(vp->rules);
     dynvar_clear(vp->plit);
@@ -6813,9 +7067,11 @@ static void subst_ll(varp_t* vp, lit_t xl, lit_t yl)
 
 // substitue [X/Y] == [X/Y], [!X/!Y]
 
-static void subst(varp_t* vp, lit_t xl, lit_t yl)
+// 0 when a rule over Y shows the substitution contradicts the formula
+static int subst(varp_t* vp, lit_t xl, lit_t yl)
 {
     variable_t* y = var_l(vp, yl);
+    int r;
 
     ASSERT(xl != yl);
     ASSERT(get_value(vp, yl) == I_UNDEF);
@@ -6829,9 +7085,11 @@ static void subst(varp_t* vp, lit_t xl, lit_t yl)
 
     subst_ll(vp, xl, yl);
     subst_ll(vp, neg_l(xl), neg_l(yl));
+    r = pb_subst(vp, xl, yl);
 
     bnd_vv(vp, y);     // mark Y as bound (to X)
     y->bl = is_neg_l(yl) ? neg_l(xl) : xl;
+    return r;
 }
 
 static ERL_NIF_TERM varp_subst(ErlNifEnv* env, int argc,
@@ -6871,10 +7129,11 @@ static ERL_NIF_TERM varp_subst(ErlNifEnv* env, int argc,
 		return enif_make_boolean(env, false);
 	    return enif_make_boolean(env, true);	    
 	}
+	int r;
 	vp->caller_env = env;
-	subst(vp, xp, yp);
+	r = subst(vp, xp, yp);
 	vp->caller_env = NULL;
-	return enif_make_boolean(env, true);
+	return enif_make_boolean(env, r != 0);
     }
 }
 
@@ -6978,6 +7237,153 @@ static int bcp_turbo(varp_t* vp, lit_t xp)
 // slack cannot spare is implied true, the rule its reason.  The terms
 // are by coefficient descending, so the walk stops at the first that
 // fits.
+// The sweep of an equality's columns (the column propagator of
+// doc/PB.md) over counts T (terms true) and U (terms undecided) per
+// column: up with the interval the carry into each column may take,
+// against the parity of the bit of c, and -- when down is asked --
+// down with the interval the carry out of each may take, 0 at the
+// top, which bounds the count of true terms in the column; a count
+// pinned at T + U says the undecided terms are true, at T false, into
+// pin[].  Returns 0 when the sum cannot be c, else 1.  The intervals
+// are exact per column, the relaxation is that a term in several
+// columns is counted independently in each.
+static int pb_eq_sweep(pbrule_t* rp, const uint32_t* T, const uint32_t* U,
+		       int down, ival_t* pin)
+{
+    uint32_t ncol = rp->ncol;
+    int64_t cin_lo[PB_MAX_COL+1], cin_hi[PB_MAX_COL+1];
+    int64_t ol, oh;
+    uint32_t j;
+
+    cin_lo[0] = cin_hi[0] = 0;
+    for (j = 0; j < ncol; j++) {
+	int64_t cj = (int64_t)((rp->c >> j) & 1);
+	int64_t tlo = (int64_t)T[j] + cin_lo[j];
+	int64_t thi = (int64_t)(T[j] + U[j]) + cin_hi[j];
+	if (tlo < cj) tlo = cj;
+	if ((tlo - cj) & 1) tlo++;
+	if ((thi - cj) & 1) thi--;
+	if (tlo > thi)
+	    return 0;
+	cin_lo[j+1] = (tlo - cj) >> 1;
+	cin_hi[j+1] = (thi - cj) >> 1;
+    }
+    if (cin_lo[ncol] > 0)
+	return 0;
+    if (!down)
+	return 1;
+    ol = oh = 0;
+    for (j = ncol; j-- > 0; ) {
+	int64_t cj = (int64_t)((rp->c >> j) & 1);
+	int64_t Tj = T[j], Uj = U[j];
+	int64_t ilo = cin_lo[j], ihi = cin_hi[j];
+	int64_t slo, shi, nlo, nhi;
+	if (ol < cin_lo[j+1]) ol = cin_lo[j+1];
+	if (oh > cin_hi[j+1]) oh = cin_hi[j+1];
+	if (ol > oh)
+	    return 0;
+	slo = cj + 2*ol - ihi;              // the true terms: cj + 2*out - in
+	shi = cj + 2*oh - ilo;
+	if (slo < Tj) slo = Tj;
+	if (shi > Tj + Uj) shi = Tj + Uj;
+	if (ilo == ihi) {                   // the parity is set
+	    int64_t par = (cj - ilo) & 1;
+	    if ((slo & 1) != par) slo++;
+	    if ((shi & 1) != par) shi--;
+	}
+	if (slo > shi)
+	    return 0;
+	pin[j] = (Uj == 0) ? I_UNDEF : (slo == Tj + Uj) ? I_TRUE
+	    : (shi == Tj) ? I_FALSE : I_UNDEF;
+	nlo = cj + 2*ol - shi;              // the carry in: cj + 2*out - count
+	nhi = cj + 2*oh - slo;
+	ol = (nlo > ilo) ? nlo : ilo;
+	oh = (nhi < ihi) ? nhi : ihi;
+    }
+    return 1;
+}
+
+// What an equality says now.  With the guard false the sum must miss
+// c, which forces only the last undecided term.  Else the sweep up:
+// a sum that cannot be c is a conflict under a true guard, the guard
+// forced false under an undecided one; a feasible sweep with every
+// term decided makes an undecided guard true.  Under a true guard
+// the sweep down forces what it pins.  Returns 0 for a conflict,
+// else 1.  detect: say but do not force.
+static int pb_eq_propagate(varp_t* vp, pbrule_t* rp, int level, int detect)
+{
+    ival_t gv = pb_guard(vp, rp);
+    cix_t cix = MAKE_PB_CIX(rp->rix);
+    uint32_t ncol = rp->ncol;
+    uint32_t T[PB_MAX_COL], U[PB_MAX_COL];
+    ival_t pin[PB_MAX_COL];
+    uint32_t j;
+
+    if (gv == I_FALSE) {
+	if (rp->nundef == 0)
+	    return (rp->sum == rp->c) ? 0 : 1;
+	if ((rp->nundef == 1) && !detect) {
+	    for (j = 0; j < rp->n; j++) {
+		lit_t l = rp->t[j].l;
+		if (get_value(vp, l) == I_UNDEF) {
+		    if (rp->sum == rp->c)
+			put_l(vp, l, I_TRUE, cix, level);
+		    else if (rp->sum + rp->t[j].a == rp->c)
+			put_l(vp, l, I_FALSE, cix, level);
+		    break;
+		}
+	    }
+	}
+	return 1;
+    }
+    for (j = 0; j < ncol; j++) {
+	T[j] = rp->col[j].ntrue;
+	U[j] = rp->col[j].nundef;
+    }
+    if (!pb_eq_sweep(rp, T, U, (gv == I_TRUE) && !detect, pin)) {
+	if (gv == I_TRUE)
+	    return 0;
+	if (!detect)
+	    put_l(vp, rp->g, I_FALSE, cix, level);
+	return 1;
+    }
+    if (gv == I_UNDEF) {
+	if ((rp->nundef == 0) && !detect)   // decided and feasible: it is c
+	    put_l(vp, rp->g, I_TRUE, cix, level);
+	return 1;
+    }
+    if (detect)
+	return 1;
+    for (j = 0; j < ncol; j++) {
+	if (pin[j] != I_UNDEF) {
+	    uint32_t k, off = rp->col[j].off, cnt = rp->col[j].cnt;
+	    for (k = off; k < off + cnt; k++) {
+		lit_t l = rp->t[rp->cterm[k]].l;
+		if (get_value(vp, l) == I_UNDEF)
+		    put_l(vp, l, pin[j], cix, level);
+	    }
+	}
+    }
+    return 1;
+}
+
+// the rule is a conflict: record it as the clauses are; 0 to stop
+// (the caller returns -1), 1 to go on collecting
+static int pb_record_conflict(varp_t* vp, pbrule_t* rp)
+{
+    cix_t cix = MAKE_PB_CIX(rp->rix);
+    if (vp->max_conflicting == 1) {
+	vp->conflicting_clauses[vp->num_conflicting++] = cix;
+	return 0;
+    }
+    else if (vp->num_conflicting < vp->max_conflicting) {
+	vp->conflicting_clauses[vp->num_conflicting++] = cix;
+	rp->conflict = 1;
+	return 1;
+    }
+    return 0;
+}
+
 static int pb_propagate(varp_t* vp, lit_t xl, int level)
 {
     literal_t* lp = l2ll(vp, xl);
@@ -6991,20 +7397,19 @@ static int pb_propagate(varp_t* vp, lit_t xl, int level)
 
 	if (rp->conflict)
 	    continue;
-	if (rp->slack < rp->c) {
-	    cix_t cix = MAKE_PB_CIX(rp->rix);
-	    if (vp->max_conflicting == 1) {
-		vp->conflicting_clauses[vp->num_conflicting++] = cix;
-		return -1;
-	    }
-	    else if (vp->num_conflicting < vp->max_conflicting) {
-		vp->conflicting_clauses[vp->num_conflicting++] = cix;
-		rp->conflict = 1;
+	if (rp->eq) {
+	    if (pb_eq_propagate(vp, rp, level, r < 0) == 0) {
+		if (!pb_record_conflict(vp, rp))
+		    return -1;
 		r = -1;
-		continue;
 	    }
-	    else
+	    continue;
+	}
+	if (rp->slack < rp->c) {
+	    if (!pb_record_conflict(vp, rp))
 		return -1;
+	    r = -1;
+	    continue;
 	}
 	if (r < 0)
 	    continue;
@@ -7205,6 +7610,29 @@ static void pb_debug_check(varp_t* vp, const char* where)
 	if (s != rp->slack)
 	    enif_fprintf(stderr, "%s: rule %u slack %lu should be %lu (level %d)\r\n",
 			 where, rp->rix, (unsigned long) rp->slack, (unsigned long) s, vp->level);
+	if (rp->eq) {
+	    uint64_t sum = 0;
+	    uint32_t nu = 0, k;
+	    for (j = 0; j < rp->n; j++) {
+		ival_t v = get_value(vp, rp->t[j].l);
+		if (v == I_TRUE) sum += rp->t[j].a;
+		else if (v == I_UNDEF) nu++;
+	    }
+	    if ((sum != rp->sum) || (nu != rp->nundef))
+		enif_fprintf(stderr, "%s: rule %u sum %lu/%u should be %lu/%u (level %d)\r\n",
+			     where, rp->rix, (unsigned long) rp->sum, rp->nundef,
+			     (unsigned long) sum, nu, vp->level);
+	    for (k = 0; k < rp->ncol; k++) {
+		uint32_t nt = 0, nd = 0, m;
+		for (m = rp->col[k].off; m < rp->col[k].off + rp->col[k].cnt; m++) {
+		    ival_t v = get_value(vp, rp->t[rp->cterm[m]].l);
+		    if (v == I_TRUE) nt++; else if (v == I_UNDEF) nd++;
+		}
+		if ((nt != rp->col[k].ntrue) || (nd != rp->col[k].nundef))
+		    enif_fprintf(stderr, "%s: rule %u column %u %u/%u should be %u/%u\r\n",
+				 where, rp->rix, k, rp->col[k].ntrue, rp->col[k].nundef, nt, nd);
+	    }
+	}
     }
     for (lev = 0; lev <= vp->level; lev++) {
 	lit_t* tv = bindings(vp, &vp->bnd[lev]);
@@ -8232,31 +8660,128 @@ static cix_t add_clause_array(varp_t* vp, int si, lit_t* lit,
 // Pseudo-Boolean rules (pbrule_t): sum a_i*l_i >= c.
 //
 
-// The rule's slack from the values as they are
+// The rule's counters from the values as they are
 static void pb_slack(varp_t* vp, pbrule_t* rp)
 {
     uint32_t i;
-    uint64_t s = 0;
-    for (i = 0; i < rp->n; i++)
-	if (get_value(vp, rp->t[i].l) != I_FALSE)
-	    s += rp->t[i].a;
+    uint64_t s = 0, sum = 0;
+    uint32_t nu = 0;
+    for (i = 0; i < rp->n; i++) {
+	ival_t v = get_value(vp, rp->t[i].l);
+	if (v != I_FALSE) s += rp->t[i].a;
+	if (v == I_TRUE) sum += rp->t[i].a;
+	if (v == I_UNDEF) nu++;
+    }
     rp->slack = s;
+    if (rp->eq) {
+	uint32_t j;
+	rp->sum = sum;
+	rp->nundef = nu;
+	for (j = 0; j < rp->ncol; j++) {
+	    uint32_t k, nt = 0, nd = 0;
+	    for (k = rp->col[j].off; k < rp->col[j].off + rp->col[j].cnt; k++) {
+		ival_t v = get_value(vp, rp->t[rp->cterm[k]].l);
+		if (v == I_TRUE) nt++;
+		else if (v == I_UNDEF) nd++;
+	    }
+	    rp->col[j].ntrue = nt;
+	    rp->col[j].nundef = nd;
+	}
+    }
+}
+
+// The columns of an equality: ncol from the most the sum can be, and
+// the terms grouped by the bits of their coefficients.  -1 out of memory.
+static int pb_columns(pbrule_t* rp)
+{
+    uint64_t sum = 0;
+    uint32_t i, j, k, total = 0;
+    for (i = 0; i < rp->n; i++) {
+	sum += rp->t[i].a;
+	total += __builtin_popcountll(rp->t[i].a);
+    }
+    rp->ncol = (sum == 0) ? 1 : 64 - __builtin_clzll(sum);
+    if ((rp->col = VARP_ALLOC(rp->ncol*sizeof(pbcol_t))) == NULL)
+	return -1;
+    if ((rp->cterm = VARP_ALLOC((total ? total : 1)*sizeof(uint32_t))) == NULL)
+	return -1;
+    memset(rp->col, 0, rp->ncol*sizeof(pbcol_t));
+    for (i = 0; i < rp->n; i++) {
+	uint64_t m = rp->t[i].a;
+	while (m) {
+	    j = __builtin_ctzll(m);
+	    m &= m - 1;
+	    rp->col[j].cnt++;
+	}
+    }
+    for (j = 0, k = 0; j < rp->ncol; j++) {
+	rp->col[j].off = k;
+	k += rp->col[j].cnt;
+	rp->col[j].cnt = 0;
+    }
+    for (i = 0; i < rp->n; i++) {
+	uint64_t m = rp->t[i].a;
+	while (m) {
+	    j = __builtin_ctzll(m);
+	    m &= m - 1;
+	    rp->cterm[rp->col[j].off + rp->col[j].cnt++] = i;
+	}
+    }
+    return 0;
+}
+
+static void pb_free(pbrule_t* rp)
+{
+    if (rp->eq) {
+	if (rp->col) VARP_FREE(rp->col);
+	if (rp->cterm) VARP_FREE(rp->cterm);
+    }
+    VARP_FREE(rp);
+}
+
+// Watch the rule: an equality both ways and its guard.  -1 out of memory.
+static int pb_watch(varp_t* vp, pbrule_t* rp)
+{
+    uint32_t i;
+    for (i = 0; i < rp->n; i++) {
+	if (pbwatch_push(vp, rp->t[i].l, rp, rp->t[i].a) < 0)
+	    return -1;
+	if (rp->eq &&
+	    (pbwatch_push(vp, neg_l(rp->t[i].l), rp, rp->t[i].a | PBW_TRUE) < 0))
+	    return -1;
+    }
+    if (rp->eq && (rp->g != LIT_TRUE) && (rp->g != LIT_FALSE)) {
+	if ((pbwatch_push(vp, rp->g, rp, 0) < 0) ||
+	    (pbwatch_push(vp, neg_l(rp->g), rp, PBW_TRUE) < 0))
+	    return -1;
+    }
+    return 0;
 }
 
 // Store and watch the rule; its terms are normalised and sorted.
 // -1 out of memory.
 static int pb_install(varp_t* vp, pbrule_t* rp)
 {
-    uint32_t i;
     rp->rix = dynvar_size(vp->rules);
     if (dynvar_append(vp->rules, &rp) < 0)
 	return -1;
-    for (i = 0; i < rp->n; i++) {
-	if (pbwatch_push(vp, rp->t[i].l, rp, rp->t[i].a) < 0)
-	    return -1;
-    }
+    if (pb_watch(vp, rp) < 0)
+	return -1;
     pb_slack(vp, rp);
     return 0;
+}
+
+static void pb_unwatch(varp_t* vp, pbrule_t* rp)
+{
+    uint32_t i;
+    for (i = 0; i < rp->n; i++) {
+	pbwatch_remove(vp, rp, rp->t[i].l);
+	if (rp->eq) pbwatch_remove(vp, rp, neg_l(rp->t[i].l));
+    }
+    if (rp->eq && (rp->g != LIT_TRUE) && (rp->g != LIT_FALSE)) {
+	pbwatch_remove(vp, rp, rp->g);
+	pbwatch_remove(vp, rp, neg_l(rp->g));
+    }
 }
 
 // What the rule says now: 0 a conflict (slack below c), else 1 with
@@ -8265,6 +8790,8 @@ static int pb_check(varp_t* vp, pbrule_t* rp)
 {
     uint64_t room;
     uint32_t j;
+    if (rp->eq)
+	return pb_eq_propagate(vp, rp, vp->level, 0);
     if (rp->slack < rp->c)
 	return 0;
     room = rp->slack - rp->c;
@@ -8272,6 +8799,92 @@ static int pb_check(varp_t* vp, pbrule_t* rp)
 	lit_t l = rp->t[j].l;
 	if (get_value(vp, l) == I_UNDEF)
 	    put_l(vp, l, I_TRUE, MAKE_PB_CIX(rp->rix), vp->level);
+    }
+    return 1;
+}
+
+// Substitution [X/Y] in the rules (subst below rewrites the clauses):
+// every rule with a term or guard over Y gets X there, is merged
+// again (X may be a term already), saturated and sorted (a >= rule),
+// given its columns again (an equality), watched and counted again
+// and checked.  A rule the merge decides goes: a >= rule that holds,
+// an equality whose guard is bound.  0 when it all contradicts (a
+// rule nothing can satisfy, or the check conflicts), else 1.  Both
+// X and Y are undecided here, at level 0.
+static int pb_subst(varp_t* vp, lit_t xl, lit_t yl)
+{
+    lit_t ls[2] = { yl, neg_l(yl) };
+    int k;
+    for (k = 0; k < 2; k++) {
+	literal_t* lp = l2ll(vp, ls[k]);
+	while (lp->npws > 0) {
+	    pbrule_t* rp = lp->pws[0].rp;
+	    uint32_t i, m;
+	    int64_t c;
+	    uint64_t sum = 0;
+	    pb_unwatch(vp, rp);              // every entry of the rule, both lists
+	    for (i = 0; i < rp->n; i++) {
+		if (L_VAR(rp->t[i].l) == L_VAR(yl))
+		    rp->t[i].l = (rp->t[i].l == yl) ? xl : neg_l(xl);
+	    }
+	    if (rp->eq && (rp->g != LIT_TRUE) && (rp->g != LIT_FALSE) &&
+		(L_VAR(rp->g) == L_VAR(yl)))
+		rp->g = (rp->g == yl) ? xl : neg_l(xl);
+	    m = rp->n;
+	    c = (int64_t) rp->c;
+	    pb_merge(rp->t, &m, &c);
+	    rp->n = m;
+	    for (i = 0; i < m; i++)
+		sum += rp->t[i].a;
+	    if (!rp->eq) {
+		if (c <= 0) {                     // holds
+		    vp->rules[rp->rix] = NULL;
+		    pb_free(rp);
+		    continue;
+		}
+		for (i = 0; i < m; i++)
+		    if (rp->t[i].a > (uint64_t)c) rp->t[i].a = (uint64_t)c;
+		sum = 0;
+		for (i = 0; i < m; i++)
+		    sum += rp->t[i].a;
+		if (sum < (uint64_t)c)
+		    return 0;                     // cannot hold
+		rp->c = (uint64_t) c;
+		qsort(rp->t, m, sizeof(pbterm_t), pb_cmp_coef);
+	    }
+	    else {
+		int decided = 0;
+		ival_t gval = I_UNDEF;
+		if ((c < 0) || ((uint64_t)c > sum)) { decided = 1; gval = I_FALSE; }
+		else if (m == 0) { decided = 1; gval = (c == 0) ? I_TRUE : I_FALSE; }
+		if (decided) {
+		    lit_t g = rp->g;
+		    vp->rules[rp->rix] = NULL;
+		    pb_free(rp);
+		    if (g == LIT_TRUE) { if (gval == I_FALSE) return 0; }
+		    else if (g == LIT_FALSE) { if (gval == I_TRUE) return 0; }
+		    else {
+			ival_t v = get_value(vp, g);
+			if (v == I_UNDEF) put_l(vp, g, gval, CLAUSE_NONE, 0);
+			else if (v != gval) return 0;
+		    }
+		    continue;
+		}
+		rp->c = (uint64_t) c;
+		qsort(rp->t, m, sizeof(pbterm_t), pb_cmp_coef);
+		if (rp->col) VARP_FREE(rp->col);
+		if (rp->cterm) VARP_FREE(rp->cterm);
+		rp->col = NULL;
+		rp->cterm = NULL;
+		if (pb_columns(rp) < 0)
+		    return 0;
+	    }
+	    if (pb_watch(vp, rp) < 0)
+		return 0;
+	    pb_slack(vp, rp);
+	    if (!pb_check(vp, rp))
+		return 0;
+	}
     }
     return 1;
 }
@@ -8296,6 +8909,12 @@ static int pb_clone(varp_t* vp, varp_t* vp0)
 	    return -1;
 	memcpy(rp, rp0, sizeof(pbrule_t) + rp0->n*sizeof(pbterm_t));
 	rp->conflict = 0;
+	if (rp->eq) {
+	    rp->col = NULL;
+	    rp->cterm = NULL;
+	    if (pb_columns(rp) < 0)
+		return -1;
+	}
 	if (pb_install(vp, rp) < 0)
 	    return -1;
     }
@@ -8327,30 +8946,56 @@ static int pb_cmp_coef(const void* a, const void* b)
 // enough) -- add_clause does it.  Else the rule is stored and checked:
 // {true, Rix}, or {false, Rix} when the values as they are violate it.
 //
-static ERL_NIF_TERM varp_add_rule(ErlNifEnv* env, int argc,
-				  const ERL_NIF_TERM argv[])
+// one term a variable: a*l + a'*l is (a+a')*l, a*l + b*!l is min(a,b)
+// off the bound and |a-b| on the larger's literal; a term with
+// nothing left goes
+static void pb_merge(pbterm_t* t, uint32_t* mp, int64_t* cp)
 {
-    UNUSED(argc);
-    varp_t* vp;
+    uint32_t m = *mp, i, j;
+    int64_t c = *cp;
+    if (m > 1) {
+	qsort(t, m, sizeof(pbterm_t), pb_cmp_var);
+	j = 0;
+	for (i = 1; i < m; i++) {
+	    if (INDEX(t[i].l) != INDEX(t[j].l)) {
+		t[++j] = t[i];
+	    }
+	    else if (t[i].l == t[j].l) {
+		t[j].a += t[i].a;
+	    }
+	    else {
+		uint64_t a = t[j].a, b = t[i].a;
+		if (a >= b) { t[j].a = a - b; c -= b; }
+		else { t[j].l = t[i].l; t[j].a = b - a; c -= a; }
+	    }
+	}
+	m = j + 1;
+	for (i = 0, j = 0; i < m; i++)
+	    if (t[i].a > 0) t[j++] = t[i];
+	m = j;
+    }
+    *mp = m;
+    *cp = c;
+}
+
+// The terms of a rule from the list [{A, L}], normalised: a negative
+// coefficient moves to the negated literal, a constant or a fact
+// folds into the bound, a variable twice is one term.  *tp is
+// allocated, *mp the count, *cp the bound moved along.  0, or -1 for a
+// bad argument, -2 out of memory.
+static int pb_terms(ErlNifEnv* env, varp_t* vp, ERL_NIF_TERM list,
+		    pbterm_t** tp, uint32_t* mp, int64_t* cp)
+{
     unsigned int n;
-    ERL_NIF_TERM list, head;
-    ErlNifSInt64 c;
+    ERL_NIF_TERM head;
+    int64_t c = *cp;
     pbterm_t* t;
-    uint32_t m = 0, i, j;
-    uint64_t sum;
-    pbrule_t* rp;
-    ERL_NIF_TERM ret;
+    uint32_t m = 0;
 
-    if (!enif_get_resource(env, argv[0], varp_res, (void**) &vp))
-	return enif_make_badarg(env);
-    if (!enif_get_list_length(env, argv[1], &n))
-	return enif_make_badarg(env);
-    if (!enif_get_int64(env, argv[2], &c))
-	return enif_make_badarg(env);
+    if (!enif_get_list_length(env, list, &n))
+	return -1;
     if ((t = VARP_ALLOC((n+1)*sizeof(pbterm_t))) == NULL)
-	return enif_raise_exception(env, ATOM(memory_limit));
-
-    list = argv[1];
+	return -2;
     while (enif_get_list_cell(env, list, &head, &list)) {
 	int arity;
 	const ERL_NIF_TERM* elem;
@@ -8360,7 +9005,7 @@ static ERL_NIF_TERM varp_add_rule(ErlNifEnv* env, int argc,
 	    !enif_get_int64(env, elem[0], &a) ||
 	    !vif_get_lit(env, vp, elem[1], &l)) {
 	    VARP_FREE(t);
-	    return enif_make_badarg(env);
+	    return -1;
 	}
 	if (a == 0)
 	    continue;
@@ -8373,7 +9018,7 @@ static ERL_NIF_TERM varp_add_rule(ErlNifEnv* env, int argc,
 	// what is bigger is for the circuits (varp_linear falls back)
 	if ((a > (1LL << 62)) || (c > (1LL << 62)) || (c < -(1LL << 62))) {
 	    VARP_FREE(t);
-	    return enif_make_badarg(env);
+	    return -1;
 	}
 	if (l == LIT_TRUE) { c -= a; continue; }
 	if (l == LIT_FALSE) continue;
@@ -8387,28 +9032,33 @@ static ERL_NIF_TERM varp_add_rule(ErlNifEnv* env, int argc,
 	m++;
     }
 
-    // one term a variable
-    if (m > 1) {
-	qsort(t, m, sizeof(pbterm_t), pb_cmp_var);
-	j = 0;
-	for (i = 1; i < m; i++) {
-	    if (INDEX(t[i].l) != INDEX(t[j].l)) {
-		t[++j] = t[i];
-	    }
-	    else if (t[i].l == t[j].l) {
-		t[j].a += t[i].a;
-	    }
-	    else {                 // a*l + b*!l = min(a,b) + |a-b|*(the larger's)
-		uint64_t a = t[j].a, b = t[i].a;
-		if (a >= b) { t[j].a = a - b; c -= b; }
-		else { t[j].l = t[i].l; t[j].a = b - a; c -= a; }
-	    }
-	}
-	m = j + 1;
-	for (i = 0, j = 0; i < m; i++)        // a term with nothing left
-	    if (t[i].a > 0) t[j++] = t[i];
-	m = j;
-    }
+    pb_merge(t, &m, &c);
+    *tp = t;
+    *mp = m;
+    *cp = c;
+    return 0;
+}
+
+static ERL_NIF_TERM varp_add_rule(ErlNifEnv* env, int argc,
+				  const ERL_NIF_TERM argv[])
+{
+    UNUSED(argc);
+    varp_t* vp;
+    ErlNifSInt64 c;
+    pbterm_t* t;
+    uint32_t m = 0, i;
+    uint64_t sum;
+    pbrule_t* rp;
+    ERL_NIF_TERM ret;
+    int r;
+
+    if (!enif_get_resource(env, argv[0], varp_res, (void**) &vp))
+	return enif_make_badarg(env);
+    if (!enif_get_int64(env, argv[2], &c))
+	return enif_make_badarg(env);
+    if ((r = pb_terms(env, vp, argv[1], &t, &m, &c)) < 0)
+	return (r == -2) ? enif_raise_exception(env, ATOM(memory_limit))
+	    : enif_make_badarg(env);
 
     if (c <= 0) {
 	VARP_FREE(t);
@@ -8467,9 +9117,116 @@ static ERL_NIF_TERM varp_add_rule(ErlNifEnv* env, int argc,
     rp->n = m;
     rp->c = (uint64_t) c;
     rp->conflict = 0;
+    rp->eq = 0;
+    rp->g = LIT_TRUE;
+    rp->ncol = 0;
+    rp->nundef = 0;
+    rp->sum = 0;
+    rp->col = NULL;
+    rp->cterm = NULL;
     memcpy(rp->t, t, m*sizeof(pbterm_t));
     VARP_FREE(t);
     if (pb_install(vp, rp) < 0) {
+	vp->caller_env = NULL;
+	return enif_raise_exception(env, ATOM(memory_limit));
+    }
+    ret = enif_make_tuple2(env, enif_make_boolean(env, pb_check(vp, rp)),
+			   enif_make_uint(env, rp->rix));
+    vp->caller_env = NULL;
+    return ret;
+}
+
+//
+// add_eq_rule(vp, [{A1,L1}, ..., {An,Ln}], C, G): G <-> sum Ai*Li = C
+//
+// Normalised as add_rule's terms are, no saturation (an equality
+// keeps its coefficients).  A guard that is a fact is a constant; a
+// sum whose bounds decide the equality binds the guard (or is true /
+// false for an assertion) and stores nothing; else the rule is
+// stored with the column propagator and checked: {Ok, Rix}.
+//
+static ERL_NIF_TERM varp_add_eq_rule(ErlNifEnv* env, int argc,
+				     const ERL_NIF_TERM argv[])
+{
+    UNUSED(argc);
+    varp_t* vp;
+    ErlNifSInt64 c;
+    pbterm_t* t;
+    uint32_t m = 0, i;
+    uint64_t sum;
+    pbrule_t* rp;
+    lit_t g;
+    ERL_NIF_TERM ret;
+    int r;
+
+    if (!enif_get_resource(env, argv[0], varp_res, (void**) &vp))
+	return enif_make_badarg(env);
+    if (!enif_get_int64(env, argv[2], &c))
+	return enif_make_badarg(env);
+    if (!vif_get_lit(env, vp, argv[3], &g))
+	return enif_make_badarg(env);
+    if ((g != LIT_TRUE) && (g != LIT_FALSE) &&
+	(vp->var_lev[INDEX(g)].level == 0)) {
+	ival_t v = get_value(vp, g);
+	if (v == I_TRUE) g = LIT_TRUE;
+	else if (v == I_FALSE) g = LIT_FALSE;
+    }
+    if ((r = pb_terms(env, vp, argv[1], &t, &m, &c)) < 0)
+	return (r == -2) ? enif_raise_exception(env, ATOM(memory_limit))
+	    : enif_make_badarg(env);
+    sum = 0;
+    for (i = 0; i < m; i++) {
+	if (t[i].a > ((1ULL << 63) - sum)) {  // the sum must stay below 2^63
+	    VARP_FREE(t);
+	    return enif_make_badarg(env);
+	}
+	sum += t[i].a;
+    }
+    vp->caller_env = env;
+    if ((c < 0) || ((uint64_t)c > sum)) {       // never c
+	VARP_FREE(t);
+	if (g == LIT_TRUE) ret = enif_make_boolean(env, false);
+	else {
+	    if (g != LIT_FALSE) put_l(vp, g, I_FALSE, CLAUSE_NONE, 0);
+	    ret = enif_make_boolean(env, true);
+	}
+	vp->caller_env = NULL;
+	return ret;
+    }
+    if (m == 0) {                               // 0 = c, c is 0
+	VARP_FREE(t);
+	if (g == LIT_FALSE) ret = enif_make_boolean(env, false);
+	else {
+	    if (g != LIT_TRUE) put_l(vp, g, I_TRUE, CLAUSE_NONE, 0);
+	    ret = enif_make_boolean(env, true);
+	}
+	vp->caller_env = NULL;
+	return ret;
+    }
+    if ((g == LIT_TRUE) && ((c == 0) || ((uint64_t)c == sum))) {
+	ival_t v = (c == 0) ? I_FALSE : I_TRUE;  // every term decided
+	for (i = 0; i < m; i++)
+	    put_l(vp, t[i].l, v, CLAUSE_NONE, 0);
+	VARP_FREE(t);
+	vp->caller_env = NULL;
+	return enif_make_boolean(env, true);
+    }
+    qsort(t, m, sizeof(pbterm_t), pb_cmp_coef);
+    if ((rp = VARP_ALLOC(sizeof(pbrule_t) + m*sizeof(pbterm_t))) == NULL) {
+	VARP_FREE(t);
+	vp->caller_env = NULL;
+	return enif_raise_exception(env, ATOM(memory_limit));
+    }
+    rp->n = m;
+    rp->c = (uint64_t) c;
+    rp->conflict = 0;
+    rp->eq = 1;
+    rp->g = g;
+    rp->col = NULL;
+    rp->cterm = NULL;
+    memcpy(rp->t, t, m*sizeof(pbterm_t));
+    VARP_FREE(t);
+    if ((pb_columns(rp) < 0) || (pb_install(vp, rp) < 0)) {
 	vp->caller_env = NULL;
 	return enif_raise_exception(env, ATOM(memory_limit));
     }
@@ -8509,6 +9266,18 @@ static ERL_NIF_TERM varp_get_rule(ErlNifEnv* env, int argc,
 		      enif_make_uint64(env, rp->c), &map);
     enif_make_map_put(env, map, enif_make_atom(env, "slack"),
 		      enif_make_uint64(env, rp->slack), &map);
+    if (rp->eq) {
+	enif_make_map_put(env, map, enif_make_atom(env, "eq"),
+			  enif_make_boolean(env, true), &map);
+	enif_make_map_put(env, map, enif_make_atom(env, "g"),
+			  external_l(env, rp->g), &map);
+	enif_make_map_put(env, map, enif_make_atom(env, "sum"),
+			  enif_make_uint64(env, rp->sum), &map);
+	enif_make_map_put(env, map, enif_make_atom(env, "undef"),
+			  enif_make_uint(env, rp->nundef), &map);
+	enif_make_map_put(env, map, enif_make_atom(env, "columns"),
+			  enif_make_uint(env, rp->ncol), &map);
+    }
     return map;
 }
 
@@ -8522,7 +9291,6 @@ static ERL_NIF_TERM varp_del_rule(ErlNifEnv* env, int argc,
     varp_t* vp;
     unsigned int rix;
     pbrule_t* rp;
-    uint32_t i;
 
     if (!enif_get_resource(env, argv[0], varp_res, (void**) &vp))
 	return enif_make_badarg(env);
@@ -8530,10 +9298,9 @@ static ERL_NIF_TERM varp_del_rule(ErlNifEnv* env, int argc,
 	return enif_make_badarg(env);
     if ((rp = get_rule(vp, rix)) == NULL)
 	return enif_make_boolean(env, false);
-    for (i = 0; i < rp->n; i++)
-	pbwatch_remove(vp, rp, rp->t[i].l);
+    pb_unwatch(vp, rp);
     vp->rules[rix] = NULL;
-    VARP_FREE(rp);
+    pb_free(rp);
     return enif_make_boolean(env, true);
 }
 

@@ -883,7 +883,12 @@ linear_compare(X, Op, A, B, Bs) ->
 		    end,
 		    {value, {bool, L}, Bs4};
 		false ->
-		    compare_sides(X, Op, La, Lb, S, Bs3)
+		    {value, V, Bs4} = compare_sides(X, Op, La, Lb, S, Bs3),
+		    case {Rule, V} of
+			{{RelOp, Lin, C}, {bool, L}} -> channel(RelOp, Lin, C, L, Bs4);
+			_ -> ok
+		    end,
+		    {value, V, Bs4}
 	    end;
 	_ ->
 	    {Va, Bs3} = val(Ra, Bs2),
@@ -951,15 +956,48 @@ rule_literal(false, Bs) -> {false, Bs};
 rule_literal(Rule = {RelOp, Lin, C}, Bs) ->
     case nif_rule(Rule, Bs) of
 	true -> rule_literal_nif(RelOp, Lin, C, Bs);
-	false -> rule_literal_tree(Rule, Bs)
+	false ->
+	    {L, Bs1} = rule_literal_tree(Rule, Bs),
+	    channel(RelOp, Lin, C, L, Bs1),
+	    {L, Bs1}
     end.
 
+%% --eq channel: the tree's equality literal e also bounds the sum in
+%% the solver: e -> sum >= C and e -> sum <= C as the rules sum + (C -
+%% lo)*!e >= C and -sum + (hi - C)*!e >= -C.  The tree gives the bits
+%% and the other direction (!e -> sum != C); the rules give the bounds
+%% the tree cannot see (Y == 3*X && Y < 10 bounds X at once).
+channel(RelOp, Lin = #lin{ terms = Ts, const = K }, C, L, Bs)
+  when RelOp =:= '='; RelOp =:= '!=' ->
+    case maps:get(eq, Bs#bs.option, rule) =:= channel andalso
+	maps:get(rules, Bs#bs.option, true) andalso fits_rule(Lin, C) of
+	true ->
+	    E = case RelOp of '=' -> L; '!=' -> neg_lit(L) end,
+	    case E of
+		false -> ok;
+		_ ->
+		    Terms = [{A, V} || {V, A} <- maps:to_list(Ts)],
+		    eq_rules(Terms, C - K, E, Bs#bs.vp)
+	    end;
+	false -> ok
+    end;
+channel(_, _, _, _, _) ->
+    ok.
+
+eq_rules(Terms, C, E, Vp) ->
+    Lo = lists:sum([min(A, 0) || {A, _} <- Terms]),
+    Hi = lists:sum([max(A, 0) || {A, _} <- Terms]),
+    Guard = case E of true -> []; _ -> [{C - Lo, -E}] end,
+    rule(Vp, Terms ++ Guard, C),
+    Guard2 = case E of true -> []; _ -> [{Hi - C, -E}] end,
+    rule(Vp, [{-A, V} || {A, V} <- Terms] ++ Guard2, -C).
+
 %% --rules (default under --ops pb): a >= comparison the solver can
-%% take is a rule there (varp_nif:add_rule); an equality is not (see
-%% rule_literal_nif), nor a sum too wide
+%% take is a rule there (varp_nif:add_rule), an equality or != one
+%% under --eq rule (varp_nif:add_eq_rule); a sum too wide is not
 nif_rule({RelOp, Lin, C}, Bs) ->
-    RelOp =:= '>=' andalso maps:get(rules, Bs#bs.option, true)
-	andalso fits_rule(Lin, C).
+    maps:get(rules, Bs#bs.option, true) andalso fits_rule(Lin, C) andalso
+	(RelOp =:= '>=' orelse maps:get(eq, Bs#bs.option, rule) =:= rule).
 
 %% what the solver's rule takes: coefficients and the bound within 2^62
 %% and their sum below 2^63; a wider sum goes to the sign tree
@@ -976,13 +1014,19 @@ fits_rule(#lin{ terms = Ts, const = K }, C) ->
 %% A rule whose literals cannot satisfy it, or that the values violate,
 %% is a contradiction, as a clause is.
 %%
-%% An equality is NOT two rules: over the bits of a number they
+%% An equality is NOT two >= rules: over the bits of a number they
 %% propagate next to nothing until most bits are decided (X == 1000.0
 %% at 32 bits ran 750k conflicts under backtracking without finding
-%% the one model), where the tree's bits are facts at once.  It stays
-%% a column tree until the column propagator exists (doc/PB.md).
+%% the one model), where the tree's bits are facts at once.  It is one
+%% equality rule with the column propagator (--eq rule), or the column
+%% tree (--eq tree), or the tree and two bounding rules (--eq channel).
 rule_literal_nif('>=', #lin{ terms = Ts, const = K }, C, Bs) ->
-    {ge_literal([{A, V} || {V, A} <- maps:to_list(Ts)], C - K, Bs), Bs}.
+    {ge_literal([{A, V} || {V, A} <- maps:to_list(Ts)], C - K, Bs), Bs};
+rule_literal_nif('=', #lin{ terms = Ts, const = K }, C, Bs) ->
+    {eq_literal([{A, V} || {V, A} <- maps:to_list(Ts)], C - K, Bs), Bs};
+rule_literal_nif('!=', Lin, C, Bs) ->
+    {L, Bs1} = rule_literal_nif('=', Lin, C, Bs),
+    {neg_lit(L), Bs1}.
 
 ge_literal(Terms, C, Bs) ->
     Lo = lists:sum([min(A, 0) || {A, _} <- Terms]),
@@ -995,6 +1039,21 @@ ge_literal(Terms, C, Bs) ->
 	    rule(Vp, Terms ++ [{C - Lo, -B}], C),
 	    rule(Vp, [{-A, V} || {A, V} <- Terms] ++ [{Hi - C + 1, B}], 1 - C),
 	    B
+    end.
+
+%% b <-> sum = C as one equality rule with b its guard
+%% (varp_nif:add_eq_rule, the column propagator of doc/PB.md)
+eq_literal(Terms, C, Bs) ->
+    Lo = lists:sum([min(A, 0) || {A, _} <- Terms]),
+    Hi = lists:sum([max(A, 0) || {A, _} <- Terms]),
+    if C < Lo; C > Hi -> false;
+       true ->
+	    Vp = Bs#bs.vp,
+	    B = varp_circuit:var(Vp),
+	    case varp_nif:add_eq_rule(Vp, Terms, C, B) of
+		{false, _} -> throw(contradiction);
+		_ -> B
+	    end
     end.
 
 rule(Vp, Terms, C) ->

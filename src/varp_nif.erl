@@ -55,7 +55,7 @@
 -export([bcp/1, bcp/2, bcp/3]).
 -export([nbcp/1]).
 -export([vbcp/2, vbcp/3]).
--export([add_rule/3, get_rule/2, del_rule/2, rule_count/1]).
+-export([add_rule/3, add_eq_rule/4, get_rule/2, del_rule/2, rule_count/1]).
 -export([add_clause/2]).
 -export([add_clause/3]).
 -export([find_clause/2]).
@@ -549,11 +549,29 @@ clauseset_size(_Vp, _Si) ->
 add_rule(_Vp, Terms, C) when is_list(Terms), is_integer(C) ->
     ?nif_stub().
 
+%% An equality, G <-> sum Ai*Li = C, any signs, G a literal or true
+%% for an assertion.  Stored with the column propagator (doc/PB.md):
+%% the bits of the coefficients place the terms in columns, a sweep
+%% up and down the columns with carry intervals propagates the bits
+%% as an adder would and the bounds as a rule would.  true when the
+%% bounds decide it (G bound accordingly), false when an assertion
+%% cannot hold, else {Ok, Rix}.
+-spec add_eq_rule(Vp::varp(), Terms::[{integer(), literal()}], C::integer(),
+		  G::literal() | true) ->
+	  boolean() | {boolean(), non_neg_integer()}.
+add_eq_rule(_Vp, Terms, C, _G) when is_list(Terms), is_integer(C) ->
+    ?nif_stub().
+
 %% The rule as stored: its terms (positive coefficients), bound and
-%% slack (the coefficients of the terms not false); false for one gone
+%% slack (the coefficients of the terms not false); an equality also
+%% eq, its guard g, sum (the coefficients of the true terms), undef
+%% (terms undecided) and columns; false for one gone
 -spec get_rule(Vp::varp(), Rix::non_neg_integer()) ->
 	  false | #{terms := [{pos_integer(), literal()}],
-		    c := pos_integer(), slack := non_neg_integer()}.
+		    c := integer(), slack := non_neg_integer(),
+		    eq => true, g => literal() | boolean(),
+		    sum => non_neg_integer(), undef => non_neg_integer(),
+		    columns => pos_integer()}.
 get_rule(_Vp, Rix) when is_integer(Rix), Rix >= 0 ->
     ?nif_stub().
 

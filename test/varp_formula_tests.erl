@@ -668,8 +668,12 @@ arith_fold_test() ->
     ?assertEqual(N0, nvars("declare X:32, Y:32; Y == X * 1")),
     ?assert(nvars("declare X:32, Y:32; Y == X * 8") =< N0),
     ?assert(nvars("declare X:32, Y:32; Y == 8 * X") =< N0),
-    ?assert(nvars("declare X:32, Y:32; Y == X * 0") < N0),
-    ?assert(nvars("declare X:32, Y:32; Y == X * 3") > N0),
+    %% (=<: under --ops pb the equality is a rule whose guard is a
+    %% variable, and the bits of Y are facts rather than gone)
+    ?assert(nvars("declare X:32, Y:32; Y == X * 0") =< N0),
+    %% (the builtin multiplier: under --ops pb Y == 3*X is one rule)
+    ?assert(nvars("declare X:32, Y:32; Y == X * 3", #{ops => builtin}) >
+		nvars("declare X:32, Y:32; Y == X", #{ops => builtin})),
     %% and the values
     ?assertEqual(5,   v("declare X:4, Y:8; X == 5 && Y == X + 0", "Y")),
     ?assertEqual(5,   v("declare X:4, Y:8; X == 5 && Y == X - 0", "Y")),
@@ -689,8 +693,9 @@ arith_fold_test() ->
 bitwise_fold_test() ->
     N0 = nvars("declare X:32, Y:32; Y == X"),
     ?assertEqual(N0, nvars("declare X:32, Y:32; Y == (X & 0xFFFFFFFF)")),
-    %% a mask that clears bits fixes bits of Y too: fewer still
-    ?assert(nvars("declare X:32, Y:32; Y == (X & 0xFF)") < N0),
+    %% a mask that clears bits fixes bits of Y too: fewer still (or as
+    %% many facts under --ops pb, where the equality is a rule)
+    ?assert(nvars("declare X:32, Y:32; Y == (X & 0xFF)") =< N0),
     ?assertEqual(N0, nvars("declare X:32, Y:32; Y == (X | 0)")),
     ?assertEqual(N0, nvars("declare X:32, Y:32; Y == (X ^ 0xFFFFFFFF)")),
     ?assertEqual(N0, nvars("declare X:32, Y:32; Y == ~X")),
@@ -815,14 +820,32 @@ pb_rules_test_() ->
 		    {_, _, Bs} = varp_tc:run(F, [{satisfy, []}], #{ops => pb}),
 		    {varp_nif:rule_count(Bs#bs.vp), varp_nif:clauseset_size(Bs#bs.vp, 0)}
 	    end,
-    Tree = fun(F) -> ?_assertEqual(varp_tc:models(F),
-				   varp_tc:models(F, #{ops => pb, rules => false})) end,
+    Tree = fun(F) ->
+		   {_, _, Bs} = varp_tc:run(F, [{satisfy, []}], #{ops => pb, eq => tree}),
+		   {varp_nif:rule_count(Bs#bs.vp), varp_nif:clauseset_size(Bs#bs.vp, 0)}
+	   end,
+    Channel = fun(F) ->
+		      {_, _, Bs} = varp_tc:run(F, [{satisfy, []}],
+					       #{ops => pb, eq => channel}),
+		      {varp_nif:rule_count(Bs#bs.vp), varp_nif:clauseset_size(Bs#bs.vp, 0)}
+	      end,
+    NoRules = fun(F) -> ?_assertEqual(varp_tc:models(F),
+				      varp_tc:models(F, #{ops => pb, rules => false})) end,
     {timeout, 300,
      [?_assertMatch({N, 0} when N >= 1, Rules("declare X:8, Y:8; X < Y")),
       ?_assertMatch({N, _} when N >= 4, Rules("declare X:6, Y:6, Z:6; X <= Y && 3*Y + 2 > Z")),
-      %% an equality is no rule: the tree propagates it, two bounds do not
-      ?_assertMatch({0, _}, Rules("declare X:6, Y:6; 3*X + 2 == Y"))
-      | [{F, Tree(F)} || F <- ["declare X:4, Y:4; X - Y >= 3",
+      %% an equality is one rule of its own, no clauses
+      ?_assertMatch({1, 0}, Rules("declare X:6, Y:6; 3*X + 2 == Y")),
+      ?_assertMatch({1, 0}, Rules("declare X:5, Y:5; X != Y + 1")),
+      %% --eq tree: the column tree, no rules
+      ?_assertMatch({0, N} when N > 0, Tree("declare X:6, Y:6; 3*X + 2 == Y")),
+      %% --eq channel: the tree and two rules on its literals
+      ?_assertMatch({2, _}, Channel("declare X:6, Y:6; 3*X + 2 == Y")),
+      ?_assertMatch({2, _}, Channel("declare X:5, Y:5; X != Y + 1")),
+      ?_assertEqual(varp_tc:models("declare X:8, Y:8; Y == 3*X && Y < 10"),
+		    varp_tc:models("declare X:8, Y:8; Y == 3*X && Y < 10",
+				   #{ops => pb, eq => channel}))
+      | [{F, NoRules(F)} || F <- ["declare X:4, Y:4; X - Y >= 3",
 			       "declare X:5, Y:5; X != Y + 1",
 			       "declare X:4, Y:4, Z:4; (X > Y) == (Y > Z)",
 			       "declare A:1, B:1, C:1, D:1; 2*A + 2*B + C + D >= 3"]]]}.

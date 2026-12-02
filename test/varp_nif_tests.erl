@@ -178,3 +178,190 @@ rule_test() ->
     W = varp_nif:clone(Vp, #{}),
     ?assertEqual(3, varp_nif:rule_count(W)),
     ?assertEqual(varp_nif:get_rule(Vp, R), varp_nif:get_rule(W, R)).
+
+%% The equality rule and its column propagator (varp_nif:add_eq_rule):
+%% the primitive steps one at a time
+eq_rule_test() ->
+    Vp = varp_nif:new(#{}),
+    %% x0 + 2x1 + y0 + 2y1 = z0 + 2z1 + 4c, the parity hole of doc/PB.md:
+    %% x0 = y0 = 1 gives z0 = 0 from column 0 alone
+    [X0, X1, Y0, Y1, Z0, Z1, Cy] = [varp_nif:add_variable(Vp) || _ <- lists:seq(1, 7)],
+    Sum = [{1, X0}, {2, X1}, {1, Y0}, {2, Y1}, {-1, Z0}, {-2, Z1}, {-4, Cy}],
+    ?assertEqual({true, 0}, varp_nif:add_eq_rule(Vp, Sum, 0, true)),
+    %% normalised: -a*l is a*!l with the bound moved, so c = 7; the sum of
+    %% the coefficients is 13, four columns
+    ?assertMatch(#{eq := true, g := true, c := 7, columns := 4, undef := 7, sum := 0},
+		 varp_nif:get_rule(Vp, 0)),
+    varp_nif:push(Vp),
+    ?assert(varp_nif:decide(Vp, X0)),
+    ?assertEqual(true, varp_nif:bcp(Vp)),
+    ?assertEqual(undefined, varp_nif:value(Vp, Z0)),
+    varp_nif:push(Vp),
+    ?assert(varp_nif:decide(Vp, Y0)),
+    ?assertEqual(true, varp_nif:bcp(Vp)),
+    ?assertEqual(false, varp_nif:value(Vp, Z0)),
+    ?assertEqual(undefined, varp_nif:value(Vp, Z1)),
+    %% and the counters go back
+    varp_nif:pop(Vp),
+    ?assertEqual(undefined, varp_nif:value(Vp, Z0)),
+    ?assertMatch(#{undef := 6, sum := 1}, varp_nif:get_rule(Vp, 0)),
+    varp_nif:pop(Vp),
+    ?assertMatch(#{undef := 7, sum := 0}, varp_nif:get_rule(Vp, 0)),
+    %% the top: x1 = y1 = 1 is a left side of at least 4, so the carry
+    %% c = 1 whatever the rest (a bound, not a bit)
+    varp_nif:push(Vp),
+    ?assert(varp_nif:decide(Vp, X1)),
+    ?assertEqual(true, varp_nif:bcp(Vp)),
+    ?assertEqual(undefined, varp_nif:value(Vp, Cy)),
+    varp_nif:push(Vp),
+    ?assert(varp_nif:decide(Vp, Y1)),
+    ?assertEqual(true, varp_nif:bcp(Vp)),
+    ?assertEqual(true, varp_nif:value(Vp, Cy)),
+    ?assertEqual(0, varp_nif:implication_clause(Vp, Cy) band 16#1FFFFFFF),  %% the rule
+    varp_nif:pop(Vp),
+    %% and the other way: x1 = 1 and c = 0 leave at most 3 for y1 = 0
+    varp_nif:push(Vp),
+    ?assert(varp_nif:decide(Vp, -Cy)),
+    ?assertEqual(true, varp_nif:bcp(Vp)),
+    ?assertEqual(false, varp_nif:value(Vp, Y1)),
+    varp_nif:pop(Vp), varp_nif:pop(Vp),
+    %% a conflict: D -> x1, y1 and !c cannot be, and the analysis learns !D
+    Dd = varp_nif:add_variable(Vp),
+    {true, _} = varp_nif:add_clause(Vp, [-Dd, X1]),
+    {true, _} = varp_nif:add_clause(Vp, [-Dd, Y1]),
+    {true, _} = varp_nif:add_clause(Vp, [-Dd, -Cy]),
+    varp_nif:push(Vp),
+    ?assert(varp_nif:decide(Vp, Dd)),
+    ?assertEqual(false, varp_nif:bcp(Vp)),
+    CC = varp_nif:conflicting_clause(Vp, 0),
+    L = varp_nif:conflict(Vp, 0, CC),
+    ?assertEqual([-Dd], varp_nif:get_clause(Vp, L)),
+    varp_nif:pop(Vp),
+    ?assertMatch(#{undef := 7, sum := 0}, varp_nif:get_rule(Vp, 0)),
+
+    %% bounds, not bits: 3*X = Y over 3 bits with Y < 4 bounds X at once
+    %% (Y = 2y1 + y0, X = 4x2 + 2x1 + x0: 3X - Y = 0)
+    Wp = varp_nif:new(#{}),
+    [A0, A1, A2, B0, B1, B2] = [varp_nif:add_variable(Wp) || _ <- lists:seq(1, 6)],
+    {true, _} = varp_nif:add_eq_rule(Wp, [{3, A0}, {6, A1}, {12, A2}, {-1, B0}, {-2, B1}, {-4, B2}], 0, true),
+    varp_nif:push(Wp),
+    ?assert(varp_nif:decide(Wp, -B2)),
+    ?assertEqual(true, varp_nif:bcp(Wp)),
+    ?assertEqual(false, varp_nif:value(Wp, A2)),     %% 3X < 4 so X < 2
+    ?assertEqual(false, varp_nif:value(Wp, A1)),
+    varp_nif:pop(Wp),
+
+    %% the guard: g <-> X = 5 over 3 bits
+    Gp = varp_nif:new(#{}),
+    [G, V0, V1, V2] = [varp_nif:add_variable(Gp) || _ <- lists:seq(1, 4)],
+    {true, 0} = varp_nif:add_eq_rule(Gp, [{1, V0}, {2, V1}, {4, V2}], 5, G),
+    %% g true: the bits follow
+    varp_nif:push(Gp),
+    ?assert(varp_nif:decide(Gp, G)),
+    ?assertEqual(true, varp_nif:bcp(Gp)),
+    ?assertEqual({true, false, true},
+		 {varp_nif:value(Gp, V0), varp_nif:value(Gp, V1), varp_nif:value(Gp, V2)}),
+    varp_nif:pop(Gp),
+    %% a bit off 5 makes g false
+    varp_nif:push(Gp),
+    ?assert(varp_nif:decide(Gp, V1)),
+    ?assertEqual(true, varp_nif:bcp(Gp)),
+    ?assertEqual(false, varp_nif:value(Gp, G)),
+    varp_nif:pop(Gp),
+    %% all bits at 5 make g true
+    varp_nif:push(Gp),
+    ?assert(varp_nif:decide(Gp, V0)),
+    ?assertEqual(true, varp_nif:bcp(Gp)),
+    ?assertEqual(undefined, varp_nif:value(Gp, G)),
+    varp_nif:push(Gp),
+    ?assert(varp_nif:decide(Gp, -V1)),
+    ?assertEqual(true, varp_nif:bcp(Gp)),
+    varp_nif:push(Gp),
+    ?assert(varp_nif:decide(Gp, V2)),
+    ?assertEqual(true, varp_nif:bcp(Gp)),
+    ?assertEqual(true, varp_nif:value(Gp, G)),
+    varp_nif:pop(Gp), varp_nif:pop(Gp), varp_nif:pop(Gp),
+    %% g false: the last bit is kept off 5
+    varp_nif:push(Gp),
+    ?assert(varp_nif:decide(Gp, -G)),
+    ?assertEqual(true, varp_nif:bcp(Gp)),
+    varp_nif:push(Gp),
+    ?assert(varp_nif:decide(Gp, V0)),
+    ?assertEqual(true, varp_nif:bcp(Gp)),
+    varp_nif:push(Gp),
+    ?assert(varp_nif:decide(Gp, V2)),
+    ?assertEqual(true, varp_nif:bcp(Gp)),
+    ?assertEqual(true, varp_nif:value(Gp, V1)),
+    varp_nif:pop(Gp), varp_nif:pop(Gp), varp_nif:pop(Gp),
+    %% and its reason holds up in the analysis: E -> !g, v0, v2, !v1 learns !E
+    E = varp_nif:add_variable(Gp),
+    [{true, _} = varp_nif:add_clause(Gp, Cl)
+     || Cl <- [[-E, -G], [-E, V0], [-E, V2], [-E, -V1]]],
+    varp_nif:push(Gp),
+    ?assert(varp_nif:decide(Gp, E)),
+    ?assertEqual(false, varp_nif:bcp(Gp)),
+    ?assertEqual([-E], varp_nif:get_clause(Gp, varp_nif:conflict(Gp, 0, varp_nif:conflicting_clause(Gp, 0)))),
+    varp_nif:pop(Gp),
+
+    %% the reason is minimal: with v0 decided (and right for 5) at a
+    %% level of its own, E -> g and E -> v1 conflicts in bit 1 alone, so
+    %% the learnt clause is !E and does not drag v0 along
+    E2 = varp_nif:add_variable(Gp),
+    [{true, _} = varp_nif:add_clause(Gp, Cl) || Cl <- [[-E2, G], [-E2, V1]]],
+    varp_nif:push(Gp),
+    ?assert(varp_nif:decide(Gp, V0)),
+    ?assertEqual(true, varp_nif:bcp(Gp)),
+    varp_nif:push(Gp),
+    ?assert(varp_nif:decide(Gp, E2)),
+    ?assertEqual(false, varp_nif:bcp(Gp)),
+    ?assertEqual([-E2], varp_nif:get_clause(Gp, varp_nif:conflict(Gp, 0, varp_nif:conflicting_clause(Gp, 0)))),
+    varp_nif:pop(Gp), varp_nif:pop(Gp),
+    %% decided by the bounds: nothing stored, the guard bound
+    H = varp_nif:add_variable(Gp),
+    ?assertEqual(true, varp_nif:add_eq_rule(Gp, [{1, V0}, {2, V1}], 7, H)),
+    ?assertEqual(false, varp_nif:value(Gp, H)),
+    ?assertEqual(false, varp_nif:add_eq_rule(Gp, [{1, V0}, {2, V1}], 7, true)),
+    ?assertEqual(true, varp_nif:add_eq_rule(Gp, [{1, V0}, {2, V1}], 3, true)),
+    ?assertEqual({true, true}, {varp_nif:value(Gp, V0), varp_nif:value(Gp, V1)}),
+    ?assertEqual(1, varp_nif:rule_count(Gp)),
+    %% a clone has it, with the counters over the clone's values
+    Cp = varp_nif:clone(Gp, #{}),
+    ?assertEqual(varp_nif:get_rule(Gp, 0), varp_nif:get_rule(Cp, 0)),
+    ?assert(varp_nif:del_rule(Gp, 0)),
+    ?assertEqual(false, varp_nif:get_rule(Gp, 0)).
+
+%% Substitution (saturate's [X/Y]) rewrites the rules as it does the
+%% clauses: Y's term becomes X's, merged when X is a term already
+subst_rule_test() ->
+    Vp = varp_nif:new(#{xref => true}),
+    [A, B, C, D, G] = [varp_nif:add_variable(Vp) || _ <- lists:seq(1, 5)],
+    {true, 0} = varp_nif:add_rule(Vp, [{2, A}, {2, B}, {1, C}], 3),
+    {true, 1} = varp_nif:add_eq_rule(Vp, [{1, A}, {2, B}, {4, C}], 5, G),
+    %% [D/C]: C is replaced by D everywhere
+    ?assert(varp_nif:subst(Vp, D, C)),
+    ?assertEqual([{2, A}, {2, B}, {1, D}], maps:get(terms, varp_nif:get_rule(Vp, 0))),
+    ?assertEqual([{4, D}, {2, B}, {1, A}], maps:get(terms, varp_nif:get_rule(Vp, 1))),
+    %% and the rules work over D: g true forces D (5 = 4 + 1)
+    varp_nif:push(Vp),
+    ?assert(varp_nif:decide(Vp, G)),
+    ?assertEqual(true, varp_nif:bcp(Vp)),
+    ?assertEqual({true, true, false},
+		 {varp_nif:value(Vp, D), varp_nif:value(Vp, A), varp_nif:value(Vp, B)}),
+    varp_nif:pop(Vp),
+    %% [A/B] merges: 2A + 2A + D >= 3 is 4A + D >= 3, saturated 3A + D >= 3,
+    %% and A + 2A + 4D = 5 is 3A + 4D = 5
+    ?assert(varp_nif:subst(Vp, A, B)),
+    ?assertMatch(#{terms := [{3, _}, {1, _}], c := 3}, varp_nif:get_rule(Vp, 0)),
+    ?assertEqual([{3, A}, {1, D}], maps:get(terms, varp_nif:get_rule(Vp, 0))),
+    ?assertMatch(#{terms := [{4, _}, {3, _}], c := 5}, varp_nif:get_rule(Vp, 1)),
+    ?assertEqual([{4, D}, {3, A}], maps:get(terms, varp_nif:get_rule(Vp, 1))),
+    %% 3A + D >= 3 with D false forces A; 3A + 4D = 5 can never be: g is false
+    ?assertEqual(false, varp_nif:value(Vp, G)),
+    varp_nif:push(Vp),
+    ?assert(varp_nif:decide(Vp, -D)),
+    ?assertEqual(true, varp_nif:bcp(Vp)),
+    ?assertEqual(true, varp_nif:value(Vp, A)),
+    varp_nif:pop(Vp),
+    %% [!A/D] in the >= rule: 3A + !A >= 3 is 2A + 1 >= 3, A a fact
+    ?assert(varp_nif:subst(Vp, -A, D)),
+    ?assertEqual(true, varp_nif:value(Vp, A)).

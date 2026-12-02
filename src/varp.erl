@@ -10,7 +10,7 @@
 -export([start/0, start0/0]).
 -export([xref/0]).
 -export([test/0]).
--export([main/1]).
+-export([main/1, run_args/1, file_args/1]).
 -export([do_run/3, do_run/4]).
 -export([load/2]).   %% sources -> {ok,Assignments,Formula,GOpts}, used by pento_epx
 -export([strip_properties/2]).   %% --no-properties, also used by bmc
@@ -228,6 +228,25 @@ global_options() ->
 	default => false,
 	description => "Run Varp in GUI mode"
       },
+     #{ long => "server",
+	key => server,
+	spec =>  {enum,[?BOOL]},
+	default => false,
+	description => "Serve runs from --remote clients over http (varp_remote)"
+      },
+     #{ long => "port",
+	key => port,
+	spec =>  integer,
+	default => 4242,
+	description => "The port --server listens on"
+      },
+     #{ long => "remote",
+	key => remote,
+	spec =>  string,
+	default => "",
+	description => "host[:port] of a varp --server that runs the rest "
+	    "of the command line and sends the output back (port 4242)"
+      },
      #{ long => "outdir",
 	key => outdir,
 	spec =>  string,
@@ -335,6 +354,15 @@ global_options() ->
 	 description => "Under --ops pb, a linear comparison is a rule in "
 	     "the solver (sum a_i*l_i >= c, propagated and explained there) "
 	     "rather than a sign tree of clauses."
+       },
+      #{ long => "eq",
+	 key => eq,
+	 spec => {enum,[{"tree",tree},{"rule",rule},{"channel",channel}]},
+	 default => rule,
+	 description => "Under --ops pb with --rules, an equality is a "
+	     "rule in the solver with the column propagator (rule), its "
+	     "column tree of clauses (tree), or the tree and two bounding "
+	     "rules on the same literals (channel)."
        },
       #{ long => "locals",
 	 key => locals,
@@ -619,6 +647,21 @@ start0() ->
 %% ------------------------------------------------------------------
 main(Args) ->
     application:ensure_all_started(varp),
+    %% --remote host:port sends the rest of the command line to a
+    %% varp server (varp_remote) and prints what comes back
+    case varp_remote:take_remote(Args) of
+	{undefined, _} -> halt(run_args(Args));
+	{HostPort, Args1} -> halt(varp_remote:client(HostPort, Args1))
+    end.
+
+%% The command line run here; the exit code.  A varp server runs
+%% this for its clients.
+run_args(Args) ->
+    try run_args_(Args)
+    catch throw:{exit, Code} -> Code
+    end.
+
+run_args_(Args) ->
     Plugins = load_plugins(),
     GOptSpec = global_option_spec(),
     GOpts0 = load_options(GOptSpec, default_options()),
@@ -628,9 +671,13 @@ main(Args) ->
 	false -> ok;
 	true ->
 	    list_plugins(),
-	    halt(0)
+	    throw({exit, 0})
     end,
     maps:get(gui, GOpts1, false) andalso gui(Bound),
+    case maps:get(server, GOpts1, false) of
+	false -> ok;
+	true -> throw({exit, varp_remote:server(maps:get(port, GOpts1))})
+    end,
     GOpts = GOpts1#{ meta => maps:from_list(Bound) },
     Do = case Do0 of
 	     [] -> load_do(Plugins);
@@ -648,7 +695,17 @@ main(Args) ->
 		    put(exit_code, 1)
 	    end
     end,
-    halt(get(exit_code)).
+    get(exit_code).
+
+%% the file arguments of a command line, as process_args finds them
+%% (what a remote run has to send along)
+file_args(Args) ->
+    Plugins = load_plugins(),
+    GOptSpec = global_option_spec(),
+    GOpts0 = load_options(GOptSpec, default_options()),
+    {_Do, Files, _GOpts, _Bound} =
+	process_args(Args, Plugins, [], [], GOptSpec, GOpts0, []),
+    Files.
 
 gui(Bound) ->
     varp_wx:start(Bound),
