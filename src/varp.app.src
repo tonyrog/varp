@@ -27,5 +27,5 @@
 		    {"dbg",    "debug",      varp_debug}
 		   ]}
 	 ]},
-  {applications,[kernel,stdlib]}
+  {applications,[kernel,stdlib,rester]}
   ]}.
