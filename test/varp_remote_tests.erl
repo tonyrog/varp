@@ -51,6 +51,29 @@ remote_test_() ->
 		       ?assertEqual(1, Code),
 		       ?assertNotEqual(nomatch, string:find(Out, "cannot reach"))
 	       end},
+	      {"a config file saying server does not make the run a server",
+	       fun() ->
+		       Saved = application:get_env(varp, options),
+		       application:set_env(varp, options, [{server, true}, {port, Port}]),
+		       try
+			   {Local, LCode} = capture(fun() -> varp:run_args(Args, #{ server => false }) end),
+			   {Remote, RCode} = capture(fun() -> varp_remote:client(HP, Args) end),
+			   ?assertEqual(Local, Remote),
+			   ?assertEqual(LCode, RCode),
+			   ?assertNotEqual(nomatch, string:find(Remote, "counterexample at k=6"))
+		       after
+			   case Saved of
+			       undefined -> application:unset_env(varp, options);
+			       {ok, V} -> application:set_env(varp, options, V)
+			   end
+		       end
+	       end},
+	      {"--server, --gui and --remote in a request are refused",
+	       fun() ->
+		       {Out, Code} = capture(fun() -> varp_remote:client(HP, ["--server", "sat", File]) end),
+		       ?assertEqual(1, Code),
+		       ?assertNotEqual(nomatch, string:find(Out, "--server has no meaning on a server"))
+	       end},
 	      {"--remote is taken out of the command line wherever it is",
 	       fun() ->
 		       ?assertEqual({"h:1", ["sat", "f"]}, varp_remote:take_remote(["sat", "--remote", "h:1", "f"])),

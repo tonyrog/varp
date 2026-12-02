@@ -10,7 +10,7 @@
 -export([start/0, start0/0]).
 -export([xref/0]).
 -export([test/0]).
--export([main/1, run_args/1, file_args/1]).
+-export([main/1, run_args/1, run_args/2, file_args/1]).
 -export([do_run/3, do_run/4]).
 -export([load/2]).   %% sources -> {ok,Assignments,Formula,GOpts}, used by pento_epx
 -export([strip_properties/2]).   %% --no-properties, also used by bmc
@@ -655,16 +655,20 @@ main(Args) ->
     end.
 
 %% The command line run here; the exit code.  A varp server runs
-%% this for its clients.
+%% this for its clients, with Local overriding the options of the
+%% config file (server => false, or every run would want to serve too).
 run_args(Args) ->
-    try run_args_(Args)
+    run_args(Args, #{}).
+
+run_args(Args, Local) ->
+    try run_args_(Args, Local)
     catch throw:{exit, Code} -> Code
     end.
 
-run_args_(Args) ->
+run_args_(Args, Local) ->
     Plugins = load_plugins(),
     GOptSpec = global_option_spec(),
-    GOpts0 = load_options(GOptSpec, default_options()),
+    GOpts0 = maps:merge(load_options(GOptSpec, default_options()), Local),
     {Do0,Files,GOpts1,Bound} =
 	process_args(Args, Plugins, [], [], GOptSpec, GOpts0, []),
     case maps:get(list_plugins, GOpts1, false) of

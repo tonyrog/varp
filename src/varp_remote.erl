@@ -31,6 +31,8 @@
 
 -define(DEFAULT_PORT, 4242).
 -define(RUN_PATH, "/varp/run").
+%% what a run on the server never is, whatever the config file says
+-define(LOCAL_OPTIONS, #{ server => false, gui => false }).
 
 %% ------------------------------------------------------------------
 %% The option on the command line: --remote host[:port] or
@@ -113,40 +115,57 @@ version() ->
 run(Socket, Request, Body) ->
     case decode(Body) of
 	{ok, Args, Files} ->
-	    Dir = run_dir(),
-	    ok = file:make_dir(Dir),
-	    try
-		{Args0, Written} = place_files(Args, Files, Dir),
-		%% what the run writes (a proof) goes to Dir and comes back
-		Args1 = case lists:any(fun(A) -> lists:prefix("--outdir", A) end, Args0) of
-			    true -> Args0;
-			    false -> ["--outdir", Dir | Args0]
-			end,
-		rester_http_server:response_r(
-		  Socket, Request, 200, "OK", "",
-		  [{transfer_encoding, "chunked"},
-		   {content_type, "application/x-ndjson"}]),
-		Session = self(),
-		{Worker, Ref} =
-		    spawn_monitor(
-		      fun() ->
-			      group_leader(Session, self()),
-			      exit({done, varp:run_args(Args1)})
-		      end),
-		%% the socket speaks up when the client goes, which ends the run
-		rester_socket:setopts(Socket, [{active, once}]),
-		Code = relay(Socket, Worker, Ref, Dir ++ "/"),
-		rester_socket:setopts(Socket, [{active, false}]),
-		Out = output_files(Dir, Written),
-		send_event(Socket, #{ exit => Code, files => Out }),
-		rester_http:send_chunk_end(Socket, [])
-	    after
-		remove_dir(Dir)
+	    case local_args(Args) of
+		[A | _] ->
+		    respond(Socket, Request, 400, "Bad Request",
+			    io_lib:format("~s has no meaning on a server\n", [A]));
+		[] ->
+		    run_(Socket, Request, Args, Files)
 	    end;
 	{error, Reason} ->
 	    respond(Socket, Request, 400, "Bad Request",
 		    io_lib:format("bad request: ~p\n", [Reason]))
     end.
+
+run_(Socket, Request, Args, Files) ->
+    Dir = run_dir(),
+    ok = file:make_dir(Dir),
+    try
+	{Args0, Written} = place_files(Args, Files, Dir),
+	%% what the run writes (a proof) goes to Dir and comes back
+	Args1 = case lists:any(fun(A) -> lists:prefix("--outdir", A) end, Args0) of
+		    true -> Args0;
+		    false -> ["--outdir", Dir | Args0]
+		end,
+	rester_http_server:response_r(
+	  Socket, Request, 200, "OK", "",
+	  [{transfer_encoding, "chunked"},
+	   {content_type, "application/x-ndjson"}]),
+	Session = self(),
+	{Worker, Ref} =
+	    spawn_monitor(
+	      fun() ->
+		      group_leader(Session, self()),
+		      %% the config file of this VM may say server
+		      %% and port: that is this server, not the run
+		      exit({done, varp:run_args(Args1, ?LOCAL_OPTIONS)})
+	      end),
+	%% the socket speaks up when the client goes, which ends the run
+	rester_socket:setopts(Socket, [{active, once}]),
+	Code = relay(Socket, Worker, Ref, Dir ++ "/"),
+	rester_socket:setopts(Socket, [{active, false}]),
+	Out = output_files(Dir, Written),
+	send_event(Socket, #{ exit => Code, files => Out }),
+	rester_http:send_chunk_end(Socket, [])
+    after
+	remove_dir(Dir)
+    end.
+
+%% arguments that belong to the machine the command is typed on: a
+%% server, a gui (which halts the VM when closed) or another remote
+local_args(Args) ->
+    [A || A <- Args, lists:any(fun(P) -> lists:prefix(P, A) end,
+			       ["--server", "--port", "--gui", "--remote"])].
 
 decode(Body) ->
     try json:decode(iolist_to_binary(Body)) of
@@ -306,6 +325,7 @@ client(HostPort, Args) ->
 	{ok, FileMap} ->
 	    Body = json:encode(#{ args => [unicode:characters_to_binary(A) || A <- Args],
 				  files => FileMap }),
+	    %% io:format("Body = ~p\n", [iolist_to_binary(Body)]),
 	    Url = "http://" ++ Host ++ ":" ++ integer_to_list(Port) ++ ?RUN_PATH,
 	    Req = rester_http:make_request('POST', Url, {1,1},
 					   [{'Content-Type', "application/json"}]),

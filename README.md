@@ -346,7 +346,11 @@ over [rester](https://github.com/tonyrog/rester) (found beside varp or
 on the code path) and knows nothing of users: authentication, keys and
 quotas belong to the proxy in front of it.  `GET /varp` answers with
 the version, a liveness check.  Standard input is not forwarded, a
-formula has to be a file or `-f`.
+formula has to be a file or `-f`.  A server started from a config file
+with `{server, true}` and a `{port, N}` runs its clients' commands
+without those options: they say where the server is, not what a run
+does, and a request with `--server`, `--port`, `--gui` or `--remote`
+is refused.
 
 ### Fixed point
 
