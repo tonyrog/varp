@@ -505,13 +505,6 @@ global_options() ->
 	 default => false,
 	 description => "use clause hash, speed up validate."
        },
-      #{ long => "pb",
-	 key => pb,
-	 spec => {enum,[{"off",off},{"print",print},{"guard",guard}]},
-	 default => off,
-	 description => "Print the pseudo-Boolean rule every linear comparison "
-	     "would be; guard also prints the guarded rules of its reification."
-       },
       #{ long => "sharing",
 	 key => sharing,
 	 spec =>  {enum,[?BOOL]},
@@ -858,9 +851,9 @@ load_opb(File, Data, L) ->
 	{{error, Ln, Reason}, _} ->
 	    io:format("~s:~w error: ~p\n", [File, Ln, Reason]),
 	    {error, Reason};
-	{Kind, Clauses} when
+	Formula = {Kind, _Clauses} when
 	      Kind =:= pbs; Kind =:= pbo ->
-	    {ok, add(L, [], [], Clauses)}
+	    {ok, add(L, empty_sections(), [], Formula)}
     end.
 
 load_data(File, L) ->
@@ -1379,7 +1372,7 @@ do_run_(Do, Assignments, Formula, GOpts) ->
     end,
     case varp_nif:getopt(Bs2#bs.vp, print) of
 	false -> 
-	    {R,Acc,Bs3};
+	    ok;
 	_ ->
 	    N = if is_list(Acc) -> length(Acc);
 		   is_integer(Acc) -> Acc
@@ -1394,9 +1387,24 @@ do_run_(Do, Assignments, Formula, GOpts) ->
 		    ?CONTINUE when N>0 -> N;
 		    _ -> R
 		end,
-	    display_result(M, Method, Bs3),
-	    {R,Acc,Bs3}
-    end.
+	    display_result(M, Method, Bs3)
+    end,
+    display_objective(R, Bs3),
+    {R,Acc,Bs3}.
+
+%% an OPB objective: the best value found, proved optimal when the
+%% search ended by itself (bt and bj add the bound between models)
+display_objective(R, #bs{ objective = {_, _, Best}, vp = Vp }) when is_integer(Best) ->
+    Starexec = varp_nif:getopt(Vp, starexec),
+    %% the PB competition's exit codes: 30 optimum, 10 satisfiable
+    case R of
+	?DONE when Starexec -> put(exit_code, 30), io:format("s OPTIMUM FOUND\n");
+	?DONE -> io:format("% OPTIMUM ~w\n", [Best]);
+	_ when Starexec -> put(exit_code, 10), io:format("s SATISFIABLE\n");
+	_ -> io:format("% BEST ~w\n", [Best])
+    end;
+display_objective(_R, _Bs) ->
+    ok.
 
 
 %% a driver plugin runs the rest of the chain itself
@@ -1666,6 +1674,8 @@ output_model_header(Bs,Partial,_I) ->
 	_ ->
 	    put(output_model_header, false),
 	    if Partial -> io:format("PARTIAL\n");
+	       Bs#bs.objective =/= undefined ->
+		    ok;   %% the verdict comes last, display_objective
 	       true ->
 		    case varp_nif:getopt(Bs#bs.vp,starexec) of
 			true ->

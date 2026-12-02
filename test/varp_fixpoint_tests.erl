@@ -304,31 +304,6 @@ const_divide_test() ->
     %% a non-integer constant: 1.5 / 0.25 = 6
     ?assertEqual(6.0, v(D ++ "X == 1.5 && Y == X / 0.25", "Y")).
 
-%% --pb print: fixed point rules are in raw units, noted once (the fix
-%% layer redoes the operation on the raw integers)
-pb_print_test() ->
-    Lines = fun(Text) ->
-		    Out = varp_tc:capture(fun() -> varp_tc:run(Text, [{satisfy,[]}], #{pb => print, ops => builtin}) end),
-		    [L || L <- string:split(lists:flatten(Out), "\n", all), lists:prefix("pb: ", L)]
-	    end,
-    D = "declare X:32/fixpoint, Y:32/fixpoint; ",
-    [L1] = Lines(D ++ "Y == X + 0.25"),
-    ?assert(string:find(L1, "<-> -X + Y = 16384") =/= nomatch),
-    [L2] = Lines(D ++ "Y == X * 0.25"),
-    ?assert(string:find(L2, "<-> -X[2..31] + Y = 0") =/= nomatch),
-    [L3] = Lines(D ++ "Y == wrap(X + 0.25, 32/fixpoint)"),
-    ?assert(string:find(L3, "<-> Y = (X + 16384) mod 4294967296") =/= nomatch),
-    [L4] = Lines(D ++ "Y > X"),
-    ?assert(string:find(L4, "<-> -X + Y >= 1") =/= nomatch),
-    %% a scaling by a constant that is not a power of two: the product
-    %% is linear, the shift down is an atom with a definition
-    [D5, L5] = Lines(D ++ "Y == X * 0.1"),
-    ?assert(string:find(D5, ":= (6554*X) >> 16") =/= nomatch),
-    ?assert(string:find(L5, "<-> ") =/= nomatch andalso string:find(L5, "+ Y ") =/= nomatch),
-    [D6] = Lines("declare X:32/fixpoint, I:16/signed; I == floor(X)"),
-    ?assert(string:find(D6, "X[16..31] := (X) >> 16") =/= nomatch orelse
-	    string:find(D6, "I - X[16..31] = 0") =/= nomatch).
-
 nvars(Text, Opts) ->
     {_, _, Bs} = varp_tc:run(Text, [{satisfy,[]}], Opts),
     varp:get_number_of_variables(Bs#bs.vp).

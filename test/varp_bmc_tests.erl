@@ -452,38 +452,6 @@ share_test_() ->
 	     ?assertEqual({?INCONSISTENT, none}, Run(2, #{}))
      end}.
 
-%% --pb print through bmc: step indexed names, wrap as mod, a
-%% comparison folded to a literal inside wrap
-pb_print_test_() ->
-    Text = "define STEP 0.25;\n"
-	   "system t {\n"
-	   " state N:8, X:32/fixpoint, U:32;\n"
-	   " input C:12;\n"
-	   " init N == 0 and X == 0.0 and U == 0;\n"
-	   " next next(N) == N + 1;\n"
-	   " next next(X) == wrap(X + STEP, 32/fixpoint);\n"
-	   " next next(U) == wrap(C > 5 ? 1 : 0, 32/unsigned);\n"
-	   " reach N == 2;\n"
-	   "}\n",
-    {timeout, 300,
-     fun() ->
-	     File = varp_tc:tmpfile("pb_print.varp"),
-	     ok = file:write_file(File, Text),
-	     {0, Out} = varp_tc:cli(["--pb","print","bmc","--property","t_reach",
-				     "--k-max","2",File]),
-	     Lines = [L || L <- string:split(Out, "\n", all), lists:prefix("pb: ", L)],
-	     Has = fun(Sub) ->
-			   ?assertEqual(1, length([L || L <- Lines,
-							string:find(L, Sub) =/= nomatch]))
-		   end,
-	     Has("<-> N(0) = 0"),
-	     Has("<-> -N(0) + N(1) = 1"),
-	     Has("<-> X(1) = (X(0) + 16384) mod 4294967296"),
-	     Has("<-> C(1) >= 6"),
-	     Has("<-> N(2) = 2"),
-	     ?assertNotEqual(nomatch, string:find(Out, "% 1"))
-     end}.
-
 %% --phase auto is false under bmc (a system model is mostly zeros),
 %% true for a plain formula, and an explicit value is kept
 phase_default_test() ->

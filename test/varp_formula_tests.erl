@@ -763,53 +763,6 @@ const_divide_test() ->
     ?assertEqual(256, varp_tc:count("declare X:8, Y:8; Y == X / 0", #{divz => ignore})),
     ?assertEqual(0, count("declare X:8, Y:8; Y == X / 0")).
 
-%% --pb print: the PB rule a linear comparison would be, printed
-pb_lines(Text) ->
-    %% the printout of the builtin build (pb mode prints its own rules)
-    Out = varp_tc:capture(fun() -> varp_tc:run(Text, [{satisfy,[]}], #{pb => print, ops => builtin}) end),
-    [L || L <- string:split(lists:flatten(Out), "\n", all), lists:prefix("pb: ", L)].
-
-pb_print_test() ->
-    Has = fun(Text, Sub) ->
-		  Ls = pb_lines(Text),
-		  ?assert(lists:any(fun(L) -> string:find(L, Sub) =/= nomatch end, Ls))
-	  end,
-    Has("declare X:8, Y:8, Z:8; Y == X + Z", "<-> -X + Y - Z = 0"),
-    Has("declare X:8, Y:8, Z:8, W:8; Y == 3*X + 2*Z - W", "<-> W - 3*X + Y - 2*Z = 0"),
-    Has("declare X:8, Y:8; X < Y", "<-> -X + Y >= 1"),
-    Has("declare X:8/signed, Y:8/signed; X >= Y + 1", "<-> X - Y >= 1"),
-    Has("declare A, B, C; 3*A + 2*B + C >= 4", "<-> 3*A + 2*B + C >= 4"),
-    Has("declare X:8, Y:8; Y == wrap(X + X, 8/unsigned)", "<-> Y = (2*X) mod 256"),
-    Has("declare X:8, Y:8; Y == (X << 2) + 1", "<-> -4*X + Y = 1"),
-    Has("declare X:8, Y:8; Y == (X >> 2) + 1", "<-> -X[2..7] + Y = 1"),
-    Has("declare X:8, Y:8; Y == (X & 0x0F)", "<-> -X[0..3] + Y = 0"),
-    %% gcd and bounds
-    Has("declare X:8; 2*X >= 3", "<-> X >= 2"),
-    Has("declare X:8, Y:8; X + Y >= 0", "<-> true"),
-    Has("declare X:8, Y:8; X + Y < 0", "<-> false"),
-    Has("declare X:8, Y:8; X + 2*Y == 3 && 2*X + 4*Y == 3", "<-> false"),
-    Has("declare X:8, Y:8, D:8; Y != X + D", "<-> -D - X + Y != 0"),
-    %% a statement is a fact, no reification literal
-    ?assertEqual(["pb: -X - Y + Z = 0"], pb_lines("declare X:8, Y:8, Z:8; Z = X + Y;")),
-    %% a product is an atom: its bits, defined by a := line, then the rule
-    [D, L] = pb_lines("declare X:8, Y:8; Y == X * X"),
-    ?assert(string:find(D, ":= (X) * (X)") =/= nomatch),
-    ?assert(string:find(L, "+ Y = 0") =/= nomatch),
-    %% a division by a constant says what pins the quotient
-    [D2, _] = pb_lines("declare X:8, Y:8; Y == X / 3"),
-    ?assert(string:find(D2, ":= (X) / 3   [X = 3*q + r, 0 <= r < 3]") =/= nomatch),
-    %% a mux is two guarded rules
-    [G1, G2, _] = pb_lines("declare X:8, Y:8, C; Y == (C ? X + 1 : X)"),
-    ?assert(string:find(G1, "pb: C -> ") =/= nomatch),
-    ?assert(string:find(G1, " - X = 1") =/= nomatch),
-    ?assert(string:find(G2, "pb: !C -> ") =/= nomatch),
-    ?assert(string:find(G2, " - X = 0") =/= nomatch),
-    [D3, _] = pb_lines("declare X:8, Y:8, Z:8; Z == max(X, Y)"),
-    ?assert(string:find(D3, ":= max(X, Y)") =/= nomatch),
-    %% nothing printed without the flag
-    Out = varp_tc:capture(fun() -> varp_tc:run("declare X:8, Y:8; X < Y", [{satisfy,[]}]) end),
-    ?assertEqual(nomatch, string:find(lists:flatten(Out), "pb:")).
-
 %% --ops pb: every linear expression is one column tree; the models
 %% are those of the builtin encoders, the clauses fewer
 %% --ops pb: a comparison is a rule in the solver (varp_nif:add_rule),

@@ -978,7 +978,7 @@ bld_(X,{p,<<"wrap">>,[A,T]}, Bs) ->
     Type = type_arg(T, Bs),
     {Y,Bs1} = bld(A, Bs),
     {V,Bs2} = wrap_to(Type, Y, Bs1),
-    set(X, V, varp_linear:note_wrap(V, Y, Bs2));
+    set(X, V, Bs2);
 bld_(X,{p,<<"wrap">>,[A]}, Bs) when is_tuple(X) ->
     bld(X,{p,<<"wrap">>,[A,{type_of,X}]}, Bs);
 bld_(_X,{p,<<"wrap">>,[_A]}, _Bs) ->
@@ -1180,6 +1180,11 @@ bld_(_X,{snf,{_Vars,_Clauses,_Sections,Cs}},Bs)
   when is_list(Cs) ->
     Bs1 = build_snf(Cs, Bs),
     {{bool,?T}, Bs1};
+
+%% an OPB file (varp_opb): its constraints as facts in the solver, its
+%% objective kept for the search
+bld_(_X,{Kind,Clauses},Bs) when Kind =:= pbs; Kind =:= pbo ->
+    varp_opb:build(Clauses, Bs);
 
 bld_(X,{subst,Rx,Py,F},Bs) ->
     Bs1 = Bs#bs { subst = [{Rx,Py}|Bs#bs.subst]},
@@ -2560,7 +2565,7 @@ bld_linear(X, T, Bs) ->
     end.
 
 operation1(Op, A, Bs) ->
-    varp_linear:note1(Op, undefined, A, operation1_(Op, A, Bs)).
+    operation1_(Op, A, Bs).
 
 operation1_(Op, A, Bs) ->
     case special_op1(Op, A, Bs) of
@@ -2613,7 +2618,7 @@ builtin1(Op, A, Bs) ->
 operation1(Op, undefined, A, Bs) ->
     operation1(Op, A, Bs);
 operation1(Op, X, A, Bs) ->
-    varp_linear:note1(Op, X, A, operation1_(Op, X, A, Bs)).
+    operation1_(Op, X, A, Bs).
 
 operation1_(Op, X, A, Bs) ->
     case special_op1(Op, A, Bs) of
@@ -2663,10 +2668,8 @@ builtin1(Op, X, A, Bs) ->
 %%
 %% Binary operator
 %%
-%% --pb print: the linear form of the result is noted, a comparison
-%% prints the PB rule it would be (varp_linear)
 operation2(Op,A,B,Bs) ->
-    varp_linear:note2(Op, undefined, A, B, operation2_(Op,A,B,Bs)).
+    operation2_(Op,A,B,Bs).
 
 operation2_(Op,A,B,Bs) ->
     case special_op2(Op, A, B, Bs) of
@@ -2799,7 +2802,7 @@ operand_kind(Other)               -> Other.
 operation2(Op,undefined,Y,Z,Bs) ->
     operation2(Op,Y,Z,Bs);
 operation2(Op,X,Y,Z,Bs) ->
-    varp_linear:note2(Op, X, Y, Z, operation2_(Op,X,Y,Z,Bs)).
+    operation2_(Op,X,Y,Z,Bs).
 
 operation2_(Op,X,Y,Z,Bs) ->
     case special_op2(Op, Y, Z, Bs) of
@@ -3062,10 +3065,8 @@ shift_down(V, K) ->
 	    {int,1,[lists:last(Xs)]}   %% nothing but the sign is left
     end.
 
-%% the same, noted for --pb print: the result is an atom defined as V >> K
 shift_down(V, K, Bs) ->
-    R = shift_down(V, K),
-    {R, varp_linear:note_shift(R, V, K, Bs)}.
+    {shift_down(V, K), Bs}.
 
 %% an integer result as a fixed point value; a folded constant comes
 %% back unsigned, so it gets its zero sign bit first
@@ -4456,7 +4457,7 @@ ite_(X,Cond,T,E, Bs) when ?is_vec_type(element(1,T));
     {A1,Bs1} = operation2('band',Cv,T,Bs),
     {A2,Bs2} = operation2('band',Cnv,E,Bs1),
     {R,Bs3} = operation2('bor',X,A1,A2,Bs2),
-    {R, varp_linear:note_ite(C, R, T, E, Bs3)};
+    {R, Bs3};
 %% (Cond & false) | (~Cond & E) == ~Cond & E
 ite_(X,Cond,{bool,?F},E, Bs) -> operation2('and',X,negate(Cond),E,Bs);
 %% (Cond & T) | (~Cond & false) == Cond & T

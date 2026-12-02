@@ -249,6 +249,22 @@ main(Bs,Param,MaxLearned,MR) ->
 		_ ->
 		    conflict(Bs,Param,MaxLearned,MR)
 	    end;
+	true when Bs#bs.objective =/= undefined ->  %% a model to improve on
+	    N = MR#m.n + 1,
+	    Model = varp:output_model(Bs,false,N),
+	    V = varp_opb:objective_value(Bs),
+	    varp_nif:pop(Bs#bs.vp, ?TOP_LEVEL),
+	    MR1 = case MR#m.method of
+		      collect -> MR#m { n=N, ms = [Model|MR#m.ms] };
+		      count -> MR#m { n=N }
+		  end,
+	    case varp_opb:bound(Bs, V) of
+		{ok, Bs1} ->
+		    init(Bs1,Param,MaxLearned,MR1);
+		{optimum, Bs1} ->
+		    display_stat(Bs1,Param),
+		    return(?DONE,MR1,Bs1)
+	    end;
 	true ->  %% model
 	    Level = varp_nif:level(Bs#bs.vp),
 	    N = MR#m.n + 1,

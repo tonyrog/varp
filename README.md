@@ -116,6 +116,7 @@ given, each one seeing the state the previous one left behind.
 | `red`      | `reduction`  | add reduced clauses                               |
 | `rat`      | `rat`        | remove RAT clauses                                |
 | `cnf`      | `cnf`        | write the built formula out as DIMACS or SNF      |
+| `opb`      | `opb`        | write the clauses and rules out as OPB            |
 | `succ`     | `succ`       | successor encoding output                         |
 | `validate` | `validate`   | check a proof log                                 |
 | `mon`      | `monitor`    | live counters                                     |
@@ -151,9 +152,6 @@ search. Follow one with `bt` or `bj`:
     --starexec <bool>          report in starexec format           (false)
     --statistics <bool>        show counters                       (false)
     --sharing <bool>           build an equal subexpression once   (true)
-    --pb <mode>                off|print|guard: print the PB rule of every
-                               linear comparison, guard also its
-                               guarded (big-M) form; a dry run     (off)
     --version, -V              print the version
     --help, -h[=<plugin>]      this, or a plugin's options
     --lib <dir>                circuit library, <name>.varp loaded on use
@@ -312,22 +310,16 @@ The adder status options
 `--carry`, `--borrow` and `--overflow` have no adder to act on under
 `--ops pb`, so they do nothing there.
 
-`--pb print` shows the pseudo-Boolean view of the integer arithmetic
-without changing what is built: every linear comparison prints the rule
-it would be, `pb: v66 <-> -X + Y - Z = 0` for `Y == X + Z`, with the
-reifying literal on the left (a statement `Z = X + Y;` is a fact and
-has none), `wrap` as `Y = (2*X) mod 256`, a slice as `X[2..7]`, a
-non-linear value (a product, a divider, a mux) by its bits `v17..v23`
-(`v10..v40:3` when the bits are three ids apart), with a line that
-defines it: `v17..v23 := (X) / 3   [X = 3*q + r, 0 <= r < 3]`, `:= (X) *
-(Z)`, `:= (6554*X) >> 16` for a fixed point scaling, and a mux as two
-guarded rules `C -> m = X + 1`, `!C -> m = X`.  Fixed point rules are
-in raw units.  The rule is normalised: moved to
-one side, divided by the gcd (`2*X >= 3` is `X >= 2`), decided by the
-bounds of its variables when it can be (`X + Y >= 0` over unsigned is
-`true`).  `--pb guard` also prints the reification as the guarded rules a
-backend would lay down, `S + M*!b >= C` with the big M from the bounds.
-This is the normal form a PB backend would get; see doc/PB.md.
+The `opb` plugin writes what the solver holds as an OPB file: every
+clause as a `>= 1` constraint, every rule as itself, an equality rule
+with its guard as the guarded big-M pair plus a split variable for the
+other direction (`!g -> sum != c`), so the file has exactly the models
+of the formula over the variables that occur; the objective of an OPB
+source comes out as `min:`.  Variables are renumbered `x1..xN`,
+`--symbols` names them in comments.  With `--ops pb` this is the PB view
+of the integer arithmetic a PB solver would get:
+
+    varp --ops pb sat opb -f pilot.opb pilot.varp
 
 ### Remote runs
 
@@ -685,6 +677,9 @@ variables.
                 --symbols, -s <bool>  emit symbols as comments (false)
                 --raw, -r <bool>|debug                        (false)
 
+    opb         --file, -f <name>     output file
+                --symbols, -s <bool>  emit symbols as comments (false)
+
     satord      --size, -v <N>        selection vector size       (10)
                 --iterations, -n <N>  samples per round         (1000)
                 --rounds, -r <N>                                   (2)
@@ -739,6 +734,7 @@ Detected from the file, or from the `p` line for the DIMACS family:
 | `.varp` and others | the varp language                      |
 | `.cnf`, `.dimacs`  | DIMACS CNF                             |
 | `.snf`             | symbolic normal form (named literals)  |
+| `.opb`, `.pbo`     | pseudo-Boolean constraints (PB competition) |
 
 Several files on the command line are conjoined, as are repeated `-f`
 options, so a library and the formula that uses it can be separate:
@@ -749,6 +745,35 @@ With no file varp reads standard input.  A `.txt` or `.dat` file is
 data for the input modules a formula declares (`input md5_io;`), line
 `recno` of it, or with no file at all the bindings (`msg="hello"`);
 see `src/varp_input.erl` for the module protocol.
+
+### Pseudo-Boolean files
+
+An `.opb` file is a list of constraints over 0/1 variables,
+
+    * #variable= 6 #constraint= 3
+    min: +1 x1 +2 x2 +4 x3 ;
+    +1 x1 +2 x2 +4 x3 >= 2 ;
+    +1 x1 x4 +2 x1 x5 +4 x1 x6 +2 x2 x4 ... = 35 ;
+
+with `>=`, `=`, and also `<=`, `<`, `>`, `!=`; `~x1` is the negation
+and a product of literals `x1 x4` (the non-linear format) is their
+and.  Each constraint is a rule in the solver when it fits one (see
+the pseudo-Boolean rules above; `--rules false` builds trees), and an
+objective `min:` or `max:` makes the search an optimisation: after
+every model the search prints its value as `o <value>`, demands a
+better one (a bound on the objective) and goes on, until no better
+model exists:
+
+    varp sat bj formulas/opb/factor.opb
+    ...
+    o 7
+    o 5
+    % 2
+    % OPTIMUM 5
+
+A timeout leaves `% BEST <value>`, a file without an objective is a
+plain satisfiability problem.  With `--starexec` the verdict is the
+competition's `s OPTIMUM FOUND`.
 
 GUI and packaging
 -----------------

@@ -42,13 +42,18 @@ options() ->
 %% undo never flips them, so the search stays inside the cube
 run(Bs, Param) when is_record(Bs, bs), is_map(Param) ->
     ?dbg0("~w: bt cube=~w\n", [self(), maps:get(assume, Param, [])]),
-    N = maps:get(max, Param),
+    %% an objective (OPB) is improved on until none is better: no max
+    N = case Bs#bs.objective of
+	    undefined -> maps:get(max, Param);
+	    _ -> 0
+	end,
     Timeout = maps:get(timeout, Param, infinity),
     Vp = Bs#bs.vp,
     varp_nif:setopt(Vp, max_conflicting, 1),
     Bs1 = varp:set_local_timeout(Bs, Timeout),
     0 = varp_nif:level(Vp),
     put(proof_output, varp_nif:getopt(Vp, proof_output)),
+    put(assume, maps:get(assume, Param, [])),
     Method = varp_nif:getopt(Vp, method),
     case assume(Vp, maps:get(assume, Param, [])) of
 	false ->
@@ -109,6 +114,12 @@ collect(Bs, Count, N, Acc) ->
 
 collect_(Bs, Count, N, Acc) when N =:= 0; Count < N ->
     case varp_nif:nbcp(Bs#bs.vp) of
+	true when Bs#bs.objective =/= undefined ->
+	    Model = varp:output_model(Bs,false,Count+1),
+	    case improve(Bs) of
+		{ok, Bs1} -> collect(Bs1, Count+1, N, [Model|Acc]);
+		{optimum, Bs1} -> {?DONE, [Model|Acc], Bs1}
+	    end;
 	true ->
 	    %% io:format("model: ~p\n", [varp:get_all_bindings(Bs#bs.vp)]),
 	    Model = varp:output_model(Bs,false,Count+1),
@@ -151,6 +162,15 @@ count(Bs, Count, N) ->
 
 count_(Bs, Count, N) when N =:= 0; Count < N ->
     case varp_nif:nbcp(Bs#bs.vp) of
+	true when Bs#bs.objective =/= undefined ->
+	    case varp_nif:getopt(Bs#bs.vp,print) of
+		false -> ok;
+		_ -> varp:output_model(Bs,false,Count+1)
+	    end,
+	    case improve(Bs) of
+		{ok, Bs1} -> count(Bs1, Count+1, N);
+		{optimum, Bs1} -> {?DONE, Count+1, Bs1}
+	    end;
 	true ->
 	    case varp_nif:getopt(Bs#bs.vp,print) of
 		false -> ok;
@@ -180,6 +200,26 @@ count_(Bs, Count, N) when N =:= 0; Count < N ->
 %% undo all levels (except 0) and set level = 0
 undo_all(Bs) ->
     varp_nif:pop(Bs#bs.vp, 0).
+
+%% a model of an OPB objective: back to the top, demand a better
+%% value (varp_opb:bound), and search again under the assumptions
+improve(Bs) ->
+    V = varp_opb:objective_value(Bs),
+    undo_all(Bs),
+    case varp_opb:bound(Bs, V) of
+	{ok, Bs1} ->
+	    Vp = Bs1#bs.vp,
+	    case assume(Vp, get(assume)) of
+		true ->
+		    put(base_level, varp_nif:level(Vp)),
+		    _ = varp_nif:push(Vp),
+		    {ok, Bs1};
+		false ->
+		    {optimum, Bs1}
+	    end;
+	Optimum ->
+	    Optimum
+    end.
 
 
 %% Xi is the current decision, that failed, 
