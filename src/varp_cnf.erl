@@ -71,7 +71,7 @@ emit(Bs, Opts) when is_record(Bs,bs), is_map(Opts) ->
     end.
 
 emit_fd(Fd, Type, Symbols, Raw, Bs) ->
-    {VarMap, NumClauses, NumVars} = renumerate_clauses(Bs, Raw),
+    {VarMap, NumClauses, NumVars} = renumerate_clauses(Bs, Raw =/= false),
     case Type of
 	cnf ->
 	    emit_symbols(Fd, Symbols, Bs, VarMap),
@@ -107,19 +107,22 @@ format_snf_clause(Bs,CL,_,_VarMap) ->
     [lists:join(" ", [varp_format:format_lit(Bs,L,false)||L<-CL]), "."].
 
 %% emit symbols as comments
-%% 'c' <symbol> is <literal-number>
-%% ...
+%% 'c' <symbol> is <literal-number>     the variable's number in the file
+%% 'c' <symbol> is true|false           decided, so folded out of the clauses
 emit_symbols(_Fd, false, _Bs, _VarMap) ->
     ok;
-emit_symbols(Fd, true, Bs, _VarMap) ->
+emit_symbols(Fd, true, Bs, VarMap) ->
     N = varp:get_number_of_variables(Bs#bs.vp),
     lists:foreach(
       fun(I) ->
 	      case varp_nif:get_symbol(Bs#bs.vp,I) of
 		  [{Sym={_Name,_Args},bool,1,0}] ->
-		      Value = varp_nif:value(Bs#bs.vp,I),
+		      What = case maps:find(I, VarMap) of
+				 {ok, M} -> M;
+				 error -> varp_nif:value(Bs#bs.vp,I)
+			     end,
 		      io:format(Fd, "c ~s is ~w\n",
-				[varp_format:format_symbol(Sym),Value]);
+				[varp_format:format_symbol(Sym),What]);
 		  _ ->
 		      ok
 	      end

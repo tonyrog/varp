@@ -21,6 +21,19 @@ contains(Out, Text) ->
 %%
 %%    varp <global options>* [<plugin> <plugin options>*]* <bindings>* <files>*
 
+%% the cnf dump with symbols as comments: the stored symbol is
+%% {Name, Args}, which format_symbol has to take (a crash 2026-12-03)
+cnf_symbols_test_() ->
+    {timeout, 120,
+     fun() ->
+	     {Code,Out} = cli(["-f","declare A,B,C,D,E; [EQ 1](A,B,C,D,E)",
+			       "--ops=builtin","sat","cnf","--symbols","bt","-n=1"]),
+	     ?assertEqual(0, Code),
+	     ?assert(contains(Out, "c A is ")),
+	     ?assert(contains(Out, "p cnf ")),
+	     ?assertNot(contains(Out, "crashed"))
+     end}.
+
 %%%-------------------------------------------------------------------
 %%% Options
 %%%-------------------------------------------------------------------

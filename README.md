@@ -310,6 +310,15 @@ The adder status options
 `--carry`, `--borrow` and `--overflow` have no adder to act on under
 `--ops pb`, so they do nothing there.
 
+The cardinality forms are rules too under `--ops pb`: `[EQ K](...)`,
+`[E! ...]` and `[ONE]` are one equality rule with the column propagator,
+`[GT K]`, `[GTE K]`, `[LT K]`, `[LTE K]` a reified `>=` rule and
+`[NEQ K]` the negated equality, and `[SUM](A,B,C) == 2` or `[SUM i=1..n]
+P(i) >= 3` the same rules, a sum being a linear form whatever it is
+over.  The sorting circuit (K laps of bubble
+sort, six clauses per comparator) stays for the cases that are a
+single clause anyway, none, any and all, and under `--ops builtin`.
+
 The `opb` plugin writes what the solver holds as an OPB file: every
 clause as a `>= 1` constraint, every rule as itself, an equality rule
 with its guard as the guarded big-M pair plus a split variable for the

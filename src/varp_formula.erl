@@ -13,6 +13,7 @@
 %% for varp_linear (--ops pb): leaves, define bodies, sharing, wrap
 -export([bld/2, expand_define/2, shared/2, share/3, type_arg/2, wrap_to/3]).
 -export([build_assignment_defs/2]).
+-export([iquant/4]).
 -export([new/0, new/1]).
 -export([add_variable/1, add_atom/1]).
 -export([variable/2]).
@@ -1896,29 +1897,40 @@ build_quant_list([], _Xs, Bs) ->
 build_iquant(Fs, Qs, Bs) when is_list(Fs), is_list(Qs) ->
     build_iquant_list(Fs, Qs, Bs);
 build_iquant(F, Qs, Bs) when is_list(Qs) ->
-    build_iquant_(F, Qs, Bs).
+    build_iquant_(F, Qs, Bs, fun build_iquant_value/2).
 
-build_iquant_(F,[{op,'=',V,D}|Qs], Bs) ->
-    Ds = eval_domain(D, Bs),
-    build_iquant_domain(F, V, Ds, Qs, Bs);
-build_iquant_(F, [Expr|Qs], Bs) ->
-    case eval_meta(Expr, Bs) of
-	false -> {[],Bs};
-	true -> build_iquant_(F, Qs, Bs)
-    end;
-build_iquant_(F, [], Bs) ->
+%% a boolean term counts as the number 0/1
+build_iquant_value(F, Bs) ->
     case bld(F, Bs) of
-	{{bool,X},Bs1} -> {[{uint,1,[X]}], Bs1};
-	{X,Bs1} -> {[X],Bs1}
+	{{bool,X},Bs1} -> {{uint,1,[X]}, Bs1};
+	R -> R
     end.
 
-build_iquant_domain(F, Vn, [Y|Ys], Xs, Bs) ->
+%% the quantifier's bindings in turn with Fun(F, Bs) -> {R, Bs1} under
+%% each (the index bound in Bs#bs.meta); the Rs in order.  varp_linear
+%% sums the forms of [SUM i=..] F this way without building them.
+iquant(F, Qs, Bs, Fun) ->
+    build_iquant_(F, Qs, Bs, Fun).
+
+build_iquant_(F,[{op,'=',V,D}|Qs], Bs, Fun) ->
+    Ds = eval_domain(D, Bs),
+    build_iquant_domain(F, V, Ds, Qs, Bs, Fun);
+build_iquant_(F, [Expr|Qs], Bs, Fun) ->
+    case eval_meta(Expr, Bs) of
+	false -> {[],Bs};
+	true -> build_iquant_(F, Qs, Bs, Fun)
+    end;
+build_iquant_(F, [], Bs, Fun) ->
+    {X,Bs1} = Fun(F, Bs),
+    {[X],Bs1}.
+
+build_iquant_domain(F, Vn, [Y|Ys], Xs, Bs, Fun) ->
     Bs1 = push_meta(Vn, Y, Bs),
-    {Zs1,Bs2} = build_iquant_(F, Xs, Bs1),
+    {Zs1,Bs2} = build_iquant_(F, Xs, Bs1, Fun),
     Bs3 = pop_meta(Bs2, Bs#bs.meta),
-    {Zs2,Bs4} = build_iquant_domain(F, Vn, Ys, Xs, Bs3),
+    {Zs2,Bs4} = build_iquant_domain(F, Vn, Ys, Xs, Bs3, Fun),
     {Zs1++Zs2,Bs4};
-build_iquant_domain(_F, _Vn, [], _Xs, Bs) ->
+build_iquant_domain(_F, _Vn, [], _Xs, Bs, _Fun) ->
     {[], Bs}.
 
 build_iquant_list([F|Fs], Xs, Bs) ->
@@ -2398,17 +2410,33 @@ prod_([Y|Ys], Bs) ->
     {Yn,Bs1} = prod(Ys,Bs),
     operation2('mul', Y, Yn, Bs1).
 
+%% The cardinality forms, exactly/not/more than K of Ys true.  Under
+%% --ops pb one that is not a plain clause (0 < K < N for EQ and NEQ,
+%% 0 < K < N-1 for GT, where none/any/all are the clause) is a rule
+%% in the solver, b <-> sum >= K or the equality rule with the column
+%% propagator (varp_linear:cardinality); else the sorting circuit of
+%% varp_circuit (K laps of bubble sort, 6 clauses per comparator).
+eqk(K,X,Ys,Bs) when ?pb_ops(Bs), K > 0, K < length(Ys) ->
+    cardinality('=',K,X,Ys,Bs);
 eqk(K,X,Ys,Bs) ->
     X1 = varp_circuit:eqk(Bs#bs.vp,K,qtarget(X),circuit_args(Ys)),
     {{bool,X1},Bs}.
 
+neqk(K,X,Ys,Bs) when ?pb_ops(Bs), K > 0, K < length(Ys) ->
+    cardinality('!=',K,X,Ys,Bs);
 neqk(K,X,Ys,Bs) ->
     X1 = varp_circuit:neqk(Bs#bs.vp,K,qtarget(X),circuit_args(Ys)),
     {{bool,X1},Bs}.
 
+gtk(K,X,Ys,Bs) when ?pb_ops(Bs), K > 0, K < length(Ys) - 1 ->
+    cardinality('>',K,X,Ys,Bs);
 gtk(K,X,Ys,Bs) ->
     X1 = varp_circuit:gtk(Bs#bs.vp,K,qtarget(X),circuit_args(Ys)),
     {{bool,X1},Bs}.
+
+cardinality(Op,K,X,Ys,Bs) ->
+    {L,Bs1} = varp_linear:cardinality(Op, circuit_args(Ys), K, Bs),
+    set(X,{bool,L},Bs1).
 
 negate({bool,X}) -> {bool,lnot(X)}.
 

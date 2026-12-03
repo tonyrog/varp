@@ -87,7 +87,10 @@ format_symbol({bitindex,V,I}) ->
 format_symbol({f,Name,Args}) ->   %% a define argument that is a call
     format_symbol({p,Name,Args});
 format_symbol(Var={p,_,_}) ->
-    format_p(Var).
+    format_p(Var);
+format_symbol({Name,Args}) when is_binary(Name), is_list(Args) ->
+    %% the symbol as the solver stores it (varp_nif:get_symbol)
+    format_p({p,Name,Args}).
 
 format_binding({Var,Value}) ->
     VarFmt = format_p(Var),

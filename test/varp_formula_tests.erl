@@ -768,6 +768,44 @@ const_divide_test() ->
 %% --ops pb: a comparison is a rule in the solver (varp_nif:add_rule),
 %% no clauses of its own; --rules false builds the sign tree instead;
 %% both give the builtin encoder's models
+%% --ops pb: the cardinality forms are rules (one equality rule for
+%% [EQ K], one reified >= for [GT K], ...), with the models of the
+%% sorting circuit; the clause cases (none, any, all) stay clauses
+pb_cardinality_test_() ->
+    Same = fun(F) -> ?_assertEqual(varp_tc:models(F), varp_tc:models(F, #{ops => pb})) end,
+    Rules = fun(F) ->
+		    {_, _, Bs} = varp_tc:run(F, [{satisfy, []}], #{ops => pb}),
+		    {varp_nif:rule_count(Bs#bs.vp), varp_nif:clauseset_size(Bs#bs.vp, 0)}
+	    end,
+    D = "declare A,B,C,D,E; ",
+    {timeout, 300,
+     [{F, Same(F)} || F <- [D ++ "[EQ 1](A,B,C,D,E)", D ++ "[EQ 2](A,B,C,D,E)",
+			    D ++ "[EQ 4](A,B,C,D,E)", D ++ "[NEQ 2](A,B,C,D,E)",
+			    D ++ "[GT 1](A,B,C,D,E)", D ++ "[GTE 3](A,B,C,D,E)",
+			    D ++ "[LT 3](A,B,C,D,E)", D ++ "[LTE 2](A,B,C,D,E)",
+			    D ++ "[ONE](A,B,C,D,E)", D ++ "[EQ 2](A,B,C) || D",
+			    D ++ "![EQ 2](A,B,C,D,E) && [GT 2](A,B,C,D,E)",
+			    D ++ "[EQ 0](A,B,C,D,E)", D ++ "[EQ 5](A,B,C,D,E)",
+			    D ++ "[GT 0](A,B,C,D,E)", D ++ "[GT 3](A,B,C,D,E)",
+			    "declare P(1..6); [EQ 3, x=1..6] P(x)",
+			    "declare P(1..6); [LTE 2, x=1..6] P(x) && P(1)"]]
+     ++ [{F, Same(F)} || F <- [D ++ "[SUM](A,B,C) == 2", D ++ "[SUM](A,B,C,D) >= 2",
+			       D ++ "[SUM](A,B,C) + 1 == [SUM](C,D,E)",
+			       "declare A, X:4; [SUM](A, X) == 5",
+			       "declare X:3, Y:3, Z:3; [SUM](X,Y,Z) == 9",
+			       "declare P(1..5); [SUM i=1..5] P(i) == 3",
+			       "declare P(1..5); ([SUM i=1..5] P(i)) * 2 == 6",
+			       "declare P(1..5); [SUM i=1..5, i != 3] P(i) < 2",
+			       "declare X:32/fixpoint, Y:32/fixpoint; [SUM](X,Y) == 1.5 && X == 0.5"]]
+     ++ [?_assertMatch({1, 0}, Rules(D ++ "[SUM](A,B,C) == 2")),
+	 ?_assertMatch({1, 0}, Rules("declare P(1..5); [SUM i=1..5] P(i) == 3")),
+	 ?_assertMatch({1, 0}, Rules(D ++ "[EQ 2](A,B,C,D,E)")),
+	 ?_assertMatch({1, 0}, Rules(D ++ "[EQ 1](A,B,C,D,E)")),
+	 ?_assertMatch({N, 0} when N >= 1, Rules(D ++ "[GT 1](A,B,C,D,E)")),
+	 %% the clause cases are clauses, no rule
+	 ?_assertMatch({0, _}, Rules(D ++ "[EQ 0](A,B,C,D,E)")),
+	 ?_assertMatch({0, _}, Rules(D ++ "[GT 0](A,B,C,D,E)"))]}.
+
 pb_rules_test_() ->
     Rules = fun(F) ->
 		    {_, _, Bs} = varp_tc:run(F, [{satisfy, []}], #{ops => pb}),

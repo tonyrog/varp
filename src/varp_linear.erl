@@ -28,7 +28,7 @@
 -export([add/2, sub/2, neg/1, scale/2]).
 -export([constraint/3, normalize/1, bounds/1]).
 -export([linear_term/2, linear_term/3, linear_compare/5, materialize/3]).
--export([assert/4, lin_of_terms/1, value_of_terms/2]).
+-export([assert/4, cardinality/4, lin_of_terms/1, value_of_terms/2]).
 
 -include("varp.hrl").
 
@@ -228,6 +228,15 @@ lt(T={lop,'shl',A,B}, Bs, X) ->
 		     _ -> false
 		 end
 	 end, T, X);
+%% [SUM](...) and [SUM i=..] F: the terms' forms added, so that a sum
+%% of booleans in a comparison is one rule ([SUM](A,B,C) == 2); the
+%% whole is built as usual when a term is not linear
+lt(T={'SUM', Ys}, Bs, _X) ->
+    {Rs, Bs1} = lists:mapfoldl(fun lt_/2, Bs, Ys),
+    sum_forms(T, Rs, Bs1);
+lt(T={{'SUM', Qs}, F}, Bs, _X) ->
+    {Rs, Bs1} = varp_formula:iquant(F, Qs, Bs, fun lt_/2),
+    sum_forms(T, Rs, Bs1);
 lt({lop,'neg',A}, Bs, X) ->
     case lt(A, Bs) of
 	{lf, La, Bs1} -> {lf, scale_lf(La, -1), Bs1};
@@ -300,6 +309,16 @@ both(Op, A, B, Bs, Fun, T, X) ->
 	    end;
 	_ ->
 	    built(Op, T, Ra, Rb, Bs2, X)
+    end.
+
+sum_forms(T, Rs, Bs) ->
+    case lists:all(fun({lf, _}) -> true; (_) -> false end, Rs) of
+	true ->
+	    {lf, lists:foldl(fun({lf, L}, Acc) -> combine('add', Acc, L) end,
+			     #lf{}, Rs), Bs};
+	false ->
+	    {V, Bs1} = varp_formula:bld(T, Bs),
+	    from_value(V, Bs1)
     end.
 
 lt_(T, Bs) ->
@@ -672,16 +691,24 @@ rule(Vp, Terms, C) ->
 %% contradiction when it cannot hold.
 %% ------------------------------------------------------------------
 assert(Op, Terms, C, Bs) ->
-    Lin = lin_of_terms(Terms),
-    Rule = case Op of
-	       '>=' -> normalize({'>=', shift(Lin, -C)});
-	       '>'  -> normalize({'>=', shift(Lin, -C - 1)});
-	       '<=' -> normalize({'>=', shift(neg(Lin), C)});
-	       '<'  -> normalize({'>=', shift(neg(Lin), C - 1)});
-	       '='  -> normalize({'=', shift(Lin, -C)});
-	       '!=' -> normalize({'!=', shift(Lin, -C)})
-	   end,
-    assert_rule(Rule, Bs).
+    assert_rule(rule_of(Op, lin_of_terms(Terms), C), Bs).
+
+%% a cardinality constraint over literals, b <-> (number true) Op K,
+%% reified the way a comparison is (a rule in the solver, or its tree):
+%% the quantifier forms [EQ K], [GT K] ... under --ops pb
+cardinality(Op, Lits, K, Bs) ->
+    rule_literal(rule_of(Op, lin_of_terms([{1, L} || L <- Lits]), K), Bs).
+
+%% Lin Op C as the normalised constraint {RelOp, Lin', C'} | true | false
+rule_of(Op, Lin, C) ->
+    case Op of
+	'>=' -> normalize({'>=', shift(Lin, -C)});
+	'>'  -> normalize({'>=', shift(Lin, -C - 1)});
+	'<=' -> normalize({'>=', shift(neg(Lin), C)});
+	'<'  -> normalize({'>=', shift(neg(Lin), C - 1)});
+	'='  -> normalize({'=', shift(Lin, -C)});
+	'!=' -> normalize({'!=', shift(Lin, -C)})
+    end.
 
 shift(L, K) -> L#lin{ const = L#lin.const + K }.
 
