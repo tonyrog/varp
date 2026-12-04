@@ -1233,6 +1233,18 @@ bld_(X,{lop,Op,A,B}, Bs) when ?pb_ops(Bs), ?is_compare_op(Op), Op =/= '=' ->
 	{value, V, Bs1} when V =:= X -> {V, Bs1};
 	{value, V, Bs1} -> set(X, V, Bs1)
     end;
+%% --flat: a chain of || (of &&), "A || B || C", is one n-ary gate,
+%% what [E](A,B,C) builds, instead of the chain of binary gates the
+%% parse tree is: n+1 clauses and one variable for n operands rather
+%% than 3(n-1) and n-1, and at the top level one clause and no
+%% variable at all.  How the chain was bracketed stops mattering.
+%% Only when every operand is boolean; otherwise the pairwise build
+%% over the values, left to right, as the parse tree has it.
+bld_(X,T={lop,Op,A,B}, Bs) when Op =:= 'or'; Op =:= 'and' ->
+    case maps:get(flat, Bs#bs.option, true) andalso is_chain(Op, A, B) of
+	true -> bld_flat(X, Op, flatten(Op, T), Bs);
+	false -> bld_lop2(X, Op, A, B, Bs)
+    end;
 bld_(X,_Bld={lop,Op,A,B}, Bs) ->
     bld_lop2(X, Op, A, B, Bs);
 bld_(X,_Bld={lop,ite,C,T,E}, Bs) ->
@@ -2577,6 +2589,46 @@ bld_lop2(X, Op, A, B, Bs) ->
     {Y,Bs1} = bld(A, Bs),
     {Z,Bs2} = bld(B, Bs1),
     operation2(Op,X,Y,Z,Bs2).
+
+%% --flat-max-length N: at most N operands per gate; a longer chain is
+%% gates of N operands, left to right, chained the same way until one
+%% gate is left, which gets the target.  0 is no limit.
+flat_gate(X, Op, Vs, N, Bs) when N < 2; length(Vs) =< N ->
+    case Op of
+	'or' -> any(X, Vs, Bs);
+	'and' -> all(X, Vs, Bs)
+    end;
+flat_gate(X, Op, Vs, N, Bs) ->
+    {Gates, Bs1} = lists:mapfoldl(fun(Chunk, B) ->
+					  flat_gate(undefined, Op, Chunk, N, B)
+				  end, Bs, chunks(Vs, N)),
+    flat_gate(X, Op, Gates, N, Bs1).
+
+chunks([], _N) -> [];
+chunks(Vs, N) when length(Vs) =< N -> [Vs];
+chunks(Vs, N) ->
+    {Chunk, Rest} = lists:split(N, Vs),
+    [Chunk | chunks(Rest, N)].
+
+%% three operands or more under the same operator
+is_chain(Op, {lop,Op,_,_}, _B) -> true;
+is_chain(Op, _A, {lop,Op,_,_}) -> true;
+is_chain(_Op, _A, _B) -> false.
+
+flatten(Op, {lop,Op,A,B}) -> flatten(Op, A) ++ flatten(Op, B);
+flatten(_Op, T) -> [T].
+
+bld_flat(X, Op, Ts, Bs) ->
+    {Vs, Bs1} = lists:mapfoldl(fun bld/2, Bs, Ts),
+    case lists:all(fun({bool,_}) -> true; (_) -> false end, Vs) of
+	true ->
+	    flat_gate(X, Op, Vs, maps:get(flat_max_length, Bs1#bs.option, 0), Bs1);
+	false ->
+	    [V0 | Vr] = Vs,
+	    {Acc, Bs2} = lists:foldl(fun(V, {A, B}) -> operation2(Op, A, V, B) end,
+				     {V0, Bs1}, lists:droplast(Vr)),
+	    operation2(Op, X, Acc, lists:last(Vr), Bs2)
+    end.
 
 %% --ops pb: the linear normal form of the term, materialised as one
 %% tree (varp_linear); not linear (a product of variables, a float754

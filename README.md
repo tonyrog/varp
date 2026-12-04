@@ -152,6 +152,8 @@ search. Follow one with `bt` or `bj`:
     --starexec <bool>          report in starexec format           (false)
     --statistics <bool>        show counters                       (false)
     --sharing <bool>           build an equal subexpression once   (true)
+    --flat <bool>              a chain of || or && as one gate      (true)
+    --flat-max-length <N>      operands per gate under --flat, 0=all (0)
     --version, -V              print the version
     --help, -h[=<plugin>]      this, or a plugin's options
     --lib <dir>                circuit library, <name>.varp loaded on use
@@ -172,7 +174,8 @@ Encoding and search behaviour:
                                         with the column propagator, a tree of
                                         clauses, or both              (rule)
     --locals <bool>                     show circuit locals in models (false)
-    --assoc left|right|balanced|none    how all/any are built     (none)
+    --assoc left|right|balanced|none    shape of any/all and of a
+                                        || or && chain under --flat (none)
     --carry, --borrow, --overflow       true|false|ignore         (ignore)
     --divz true|false|ignore            divide by zero            (false)
     --fixpoint <bits>                   fraction bits of a bare /fixpoint
@@ -263,6 +266,23 @@ same text under another binding of a quantified index (`X(i) * X(i)`
 for each `i`) is another term and is built again.  `--sharing false`
 turns the sharing off, for comparison.
 
+A chain of `||` (or of `&&`), `A || B || C || D`, is one n-ary gate,
+what `[E](A,B,C,D)` builds: n+1 clauses and one variable for n
+operands instead of the 3(n-1) clauses and n-1 variables of the chain
+of binary gates the parse tree is, and at the top level a single
+clause.  How the chain was bracketed stops mattering to the proof.
+Two operands stay a binary gate; a chain with integer operands is
+bitwise and built pairwise.  `--flat false` builds the chain as
+written, for comparison.  `--flat-max-length N` caps a gate at N
+operands: a longer chain becomes gates of N, left to right, chained
+the same way until one is left, so the clauses stay short while the
+bracketing still does not matter.  `--assoc` gives the shape of every
+`any`/`all` gate, the quantifiers `[E]`/`[A]` and the flattened chains
+alike: `none` is the n-ary gate, `left` and `right` a chain of binary
+gates, `balanced` a tree.  The shape of the circuit changes the proof
+more than one would like; phase saving (`--use-phase`, on by default)
+evens most of it out, and `par` can give its clones different shapes.
+
 Division by a constant is not a divider.  `X / 8` and `X % 8` are
 wiring; for another constant `K` the quotient and remainder are new
 vectors `Q` and `R` pinned by `X == Q*K + R` and `R < K`, a constant
@@ -329,6 +349,14 @@ source comes out as `min:`.  Variables are renumbered `x1..xN`,
 of the integer arithmetic a PB solver would get:
 
     varp --ops pb sat opb -f pilot.opb pilot.varp
+
+`opb --native` writes what the solver holds as it holds it instead:
+varp's own variable numbers (`--symbols` names the literals), nothing
+folded by the top level's values, no split variables, every clause as
+a comment `* {x1,!x2}`, a rule as `+1 x1 +2 !x2 >= 2 ;` and an
+equality rule with its guard, `x6 <-> +1 x1 +1 x2 = 1 ;` (`1 <->` when
+it holds outright).  The decided variables come last as `* x6 = 1`.
+It is for reading what `--ops pb` built, not for another solver.
 
 ### Remote runs
 
@@ -451,7 +479,7 @@ table and a model does not list them; `--locals true` keeps them all,
                                         false under bmc           (auto)
     --bump-decay <f>           VSIDS activity decay per conflict; 0 keeps
                                the old order-list bump             (0.95)
-    --use-phase <bool>                  phase saving              (false)
+    --use-phase <bool>                  phase saving               (true)
     --qtype fifo|lifo|recursive         queue type            (recursive)
     --seed <integer>                    random seed                   (0)
 
@@ -688,6 +716,7 @@ variables.
 
     opb         --file, -f <name>     output file
                 --symbols, -s <bool>  emit symbols as comments (false)
+                --native <bool>       the solver's clauses and rules as they are (false)
 
     satord      --size, -v <N>        selection vector size       (10)
                 --iterations, -n <N>  samples per round         (1000)

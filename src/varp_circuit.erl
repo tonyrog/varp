@@ -519,7 +519,7 @@ any_(Vp,[],Acc) ->
     case Acc of
 	[] -> false;
 	[Y] -> Y;
-	Ys1 -> none_assoc(Vp,'or',Ys1)
+	Ys1 -> assoc(Vp,'or',lists:reverse(Ys1))
     end.
 
 -spec any(Vp::varp(), X::literal(), Ys::[literal()]) ->
@@ -532,7 +532,7 @@ any_(Vp,X,[Y|Ys],Acc) -> any_(Vp,X,Ys,[Y|Acc]);
 any_(Vp,X,[],Acc) ->
     case Acc of
 	[] -> clause(Vp,[inv(X)]);
-	Ys1 -> none_assoc(Vp,'or',X,Ys1)
+	Ys1 -> assoc(Vp,'or',X,lists:reverse(Ys1))
     end.
 
 -spec all(Vp::varp(), Ys::[literal()]) ->
@@ -545,7 +545,7 @@ all_(Vp,[],Acc) ->
     case Acc of
 	[] -> true;
 	[Y] -> Y;
-	Ys1 -> none_assoc(Vp,'and',Ys1)
+	Ys1 -> assoc(Vp,'and',lists:reverse(Ys1))
     end.
 
 -spec all(Vp::varp(), X::literal(), Ys::[literal()]) ->
@@ -558,7 +558,7 @@ all_(Vp,X,[Y|Ys],Acc) -> all_(Vp,X,Ys,[Y|Acc]);
 all_(Vp,X,[],Acc) ->
     case Acc of
 	[] -> clause(Vp,[X]);
-	Ys1 -> none_assoc(Vp,'and',X,Ys1)
+	Ys1 -> assoc(Vp,'and',X,lists:reverse(Ys1))
     end.
 
 -spec none(Vp::varp(), Ys::[literal()]) ->
@@ -583,6 +583,23 @@ parity(Vp,X,[]) -> or_gate(Vp,X,false,false);
 parity(Vp,X,Ys) -> left_assoc(Vp,'xor',X,Ys).
     
     
+%% any/all take their shape from the --assoc option of the instance
+%% (varp_formula:new sets it): none is one n-ary gate, n+1 clauses and
+%% no inner variable; left and right a chain of binary gates; balanced
+%% a tree of them.  An instance without the option builds the gate.
+assoc(Vp,Gate,Ys) ->
+    assoc(Vp,Gate,var(Vp),Ys).
+
+assoc(Vp,Gate,X,Ys) when length(Ys) < 2 ->
+    none_assoc(Vp,Gate,X,Ys);      %% X <-> Y, or the empty gate
+assoc(Vp,Gate,X,Ys) ->
+    case varp_nif:getopt(Vp, assoc) of
+	left -> left_assoc(Vp,Gate,X,Ys);
+	right -> right_assoc(Vp,Gate,X,Ys);
+	balanced -> none_assoc_(Vp,Gate,X,Ys);
+	_ -> none_assoc(Vp,Gate,X,Ys)
+    end.
+
 %% left balanced circuit 
 left_assoc(Vp,Gate,Ys) ->
     left_assoc(Vp,Gate,var(Vp),Ys).

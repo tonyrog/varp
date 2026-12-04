@@ -265,19 +265,32 @@ options() ->
 	 key   => symbols,
 	 spec => {enum,[?BOOL]},
 	 default => false,
-	 description => "Emit the symbol of every variable as a comment."
+	 description => "Emit the symbol of every variable as a comment "
+		        "(--native: name the literals)."
+       },
+      #{ long => "native",
+	 key   => native,
+	 spec => {enum,[?BOOL]},
+	 default => false,
+	 description => "Write the clauses and rules as the solver holds them: "
+		        "varp's variable numbers, nothing folded, clauses as "
+		        "comments, an equality rule with its guard. Not OPB."
        }
     ].
 
 run(Bs, Opts) when is_record(Bs, bs), is_map(Opts) ->
     Symbols = maps:get(symbols, Opts),
+    Emit = case maps:get(native, Opts) of
+	       true -> fun emit_native/3;
+	       false -> fun emit_fd/3
+	   end,
     case maps:get(file, Opts) of
 	"" ->
-	    emit_fd(user, Symbols, Bs);
+	    Emit(user, Symbols, Bs);
 	File ->
 	    case file:open(File, [write]) of
 		{ok, Fd} ->
-		    try emit_fd(Fd, Symbols, Bs)
+		    try Emit(Fd, Symbols, Bs)
 		    after file:close(Fd)
 		    end;
 		{error, Reason} ->
@@ -286,6 +299,79 @@ run(Bs, Opts) when is_record(Bs, bs), is_map(Opts) ->
 		    {?ERROR, Reason, Bs}
 	    end
     end.
+
+%%--------------------------------------------------------------------
+%% --native: what the solver holds, as it holds it.  Literals are
+%% varp's own (x17, !x17; with --symbols the symbol, X[3]), nothing is
+%% folded by the top level's values and no variable is split: a clause
+%% is a comment "* {x1,!x2}", a rule "+1 x1 +2 !x2 >= 2 ;" and an
+%% equality rule "g <-> +1 x1 +1 x2 = 1 ;" with its guard (1: holds,
+%% 0: its negation holds).  The top level's values come last as
+%% "* x3 = 1".  Readable, not an OPB file.
+%%--------------------------------------------------------------------
+
+emit_native(Fd, Symbols, Bs) ->
+    Vp = Bs#bs.vp,
+    Lit = fun(L) -> native_lit(Bs, Symbols, L) end,
+    Clauses = native_clauses(Vp, varp_nif:clauseset_first(Vp, delta), Lit, []),
+    Rules = native_rules(Vp, 0, varp_nif:rule_count(Vp), Lit, []),
+    Facts = [[Lit(V), " = ", case varp_nif:value(Vp, V) of true -> "1"; false -> "0" end]
+	     || V <- lists:seq(1, varp:get_number_of_variables(Vp)),
+		varp_nif:value(Vp, V) =/= undefined],
+    io:format(Fd, "* native: ~w clauses, ~w rules, ~w decided of ~w variables\n",
+	      [length(Clauses), length(Rules), length(Facts),
+	       varp:get_number_of_variables(Vp)]),
+    [io:format(Fd, "* ~s\n", [C]) || C <- Clauses],
+    case Bs#bs.objective of
+	{Dir, Terms, _} ->
+	    io:format(Fd, "~w: ~s;\n",
+		      [Dir, [native_term(A, L, Lit) || {A, L} <- Terms, is_integer(L)]]);
+	undefined -> ok
+    end,
+    [io:format(Fd, "~s\n", [R]) || R <- Rules],
+    [io:format(Fd, "* ~s\n", [F]) || F <- Facts],
+    {?CONTINUE, [], Bs}.
+
+native_lit(Bs, true, L) ->
+    varp_format:format_lit(Bs, L);
+native_lit(_Bs, false, L) when L < 0 ->
+    ["!x", integer_to_list(-L)];
+native_lit(_Bs, false, L) ->
+    ["x", integer_to_list(L)].
+
+native_term(A, L, Lit) ->
+    [if A < 0 -> ""; true -> "+" end, integer_to_list(A), " ", Lit(L), " "].
+
+native_clauses(_Vp, false, _Lit, Acc) ->
+    lists:reverse(Acc);
+native_clauses(Vp, I, Lit, Acc) ->
+    Acc1 = case varp_nif:get_clause(Vp, I, undefined, true) of
+	       Ls when is_list(Ls) ->
+		   [["{", lists:join(",", [Lit(L) || L <- Ls]), "}"] | Acc];
+	       _ -> Acc
+	   end,
+    native_clauses(Vp, varp_nif:clauseset_next(Vp, I), Lit, Acc1).
+
+native_rules(_Vp, Rix, Count, _Lit, Acc) when Rix >= Count ->
+    lists:reverse(Acc);
+native_rules(Vp, Rix, Count, Lit, Acc) ->
+    Acc1 = case varp_nif:get_rule(Vp, Rix) of
+	       false -> Acc;
+	       #{ terms := Ts, c := C } = R ->
+		   Sum = [native_term(A, L, Lit) || {A, L} <- Ts],
+		   Line = case R of
+			      #{ eq := true, g := G } ->
+				  [guard(G, Lit), " <-> ", Sum, "= ", integer_to_list(C), " ;"];
+			      _ ->
+				  [Sum, ">= ", integer_to_list(C), " ;"]
+			  end,
+		   [Line | Acc]
+	   end,
+    native_rules(Vp, Rix + 1, Count, Lit, Acc1).
+
+guard(true, _Lit) -> "1";
+guard(false, _Lit) -> "0";
+guard(G, Lit) -> Lit(G).
 
 %% the dump state: varp variable -> x number, the next number (split
 %% variables take numbers of their own), the lines in reverse

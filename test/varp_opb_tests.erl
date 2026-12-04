@@ -93,6 +93,24 @@ dump_test_() ->
 		   ?assertEqual(varp_tc:count(Text, Opts), count(Out))
 	       end || Eq <- [rule, tree, channel]]
       end},
+     {"--native writes the solver's own clauses and rules, not OPB",
+      fun() ->
+	      Out = varp_tc:tmpfile("native_dump.txt"),
+	      Text = "declare A,B,C,D,E; [EQ 1](A,B,C,D,E) && (A || B)",
+	      varp_tc:run(Text, [{satisfy, []}, {opb, [{file, Out}, {native, true}]}], #{ ops => pb }),
+	      {ok, Dump} = file:read_file(Out),
+	      Lines = string:split(Dump, "\n", all),
+	      %% the one rule with its guard, varp's numbers, clauses as comments
+	      ?assertMatch([_], [L || L <- Lines, binary:match(L, <<" <-> +1 x1 +1 x2 +1 x3 +1 x4 +1 x5 = 1 ;">>) =/= nomatch]),
+	      ?assertMatch([_ | _], [L || L <- Lines, binary:match(L, <<"* {">>) =/= nomatch]),
+	      ?assertMatch({_, _}, binary:match(Dump, <<"* native: ">>)),
+	      ?assertEqual(nomatch, binary:match(Dump, <<"#variable=">>)),
+	      %% with --symbols the literals are named
+	      Out2 = varp_tc:tmpfile("native_dump_symbols.txt"),
+	      varp_tc:run(Text, [{satisfy, []}, {opb, [{file, Out2}, {native, true}, {symbols, true}]}], #{ ops => pb }),
+	      {ok, Dump2} = file:read_file(Out2),
+	      ?assertMatch({_, _}, binary:match(Dump2, <<"+1 A +1 B +1 C +1 D +1 E = 1 ;">>))
+      end},
      {"an unsatisfiable formula dumps as an unsatisfiable file",
       fun() ->
 	      Out = varp_tc:tmpfile("unsat_dump.opb"),

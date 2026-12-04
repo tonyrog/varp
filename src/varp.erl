@@ -207,7 +207,7 @@ global_options() ->
      #{ long => "use-phase",
 	key => use_phase,
 	spec => {enum,[?BOOL]},
-	default => false,
+	default => true,
 	description => "Use variable phase saving."
       },
      #{ long => "turbo",
@@ -324,7 +324,9 @@ global_options() ->
 		   {"none", none}
 		  ]},
 	 default => none,
-	 description => "Specify the order how all and any are built."
+	 description => "How any/all (and a chain of || or && under --flat) "
+		        "are built: none is one n-ary gate, left/right a "
+		        "chain of binary gates, balanced a tree."
        },
       #{ long => "adder",
 	 key => adder,
@@ -510,6 +512,19 @@ global_options() ->
 	 spec =>  {enum,[?BOOL]},
 	 default => true,
 	 description => "Build an equal subexpression once (structural sharing)."
+       },
+      #{ long => "flat",
+	 key => flat,
+	 spec =>  {enum,[?BOOL]},
+	 default => true,
+	 description => "Build a chain of || (of &&) as one n-ary gate."
+       },
+      #{ long => "flat-max-length",
+	 key => flat_max_length,
+	 spec =>  integer,
+	 default => 0,
+	 description => "Operands per gate under --flat; a longer chain is "
+		        "gates of this many, chained (0: no limit)."
        },
       #{ long => "xref",
 	 key => xref,

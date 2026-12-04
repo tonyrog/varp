@@ -737,6 +737,60 @@ share_test() ->
     ?assertEqual(256, count(A)),
     ?assertEqual(varp_tc:models(A, #{sharing => false}), models(A)).
 
+%% --flat: a chain of || or && is one n-ary gate, not a chain of
+%% binary ones; the models are the same, the circuit smaller, and the
+%% bracketing of the chain makes no difference
+flat_test() ->
+    D = "declare A,B,C,D,E; ",
+    Or = D ++ "A || B || C || D || E",
+    And = D ++ "(A && B && C && D && E) || (!A && !B)",
+    Nested = D ++ "(A || B) || (C || (D || E))",
+    %% the main variable and the five, as [E](A,B,C,D,E); the chain of
+    %% binary gates needs three more
+    ?assertEqual(6, nvars(Or)),
+    ?assertEqual(6 + 3, nvars(Or, #{flat => false})),
+    ?assertEqual(nvars(Or), nvars(Nested)),
+    ?assertEqual(31, count(Or)),
+    [begin
+	 ?assertEqual(varp_tc:models(T, #{flat => false}), models(T)),
+	 ?assertEqual(varp_tc:models(T, #{flat => false, ops => pb}), models(T))
+     end || T <- [Or, And, Nested]],
+    %% two operands stay the binary gate
+    ?assertEqual(nvars(D ++ "A || B", #{flat => false}), nvars(D ++ "A || B")),
+    %% integers in the chain: the pairwise build (bitwise or of vectors)
+    I = "declare X:3, Y:3, Z:3; Z == (X | Y | 1)",
+    ?assertEqual(varp_tc:models(I, #{flat => false}), models(I)),
+    %% a quantified body, a define and a reified chain
+    Q = "declare P(i), Q(i); [A i=1..3] (P(i) || Q(i) || P(i+1))",
+    ?assertEqual(varp_tc:models(Q, #{flat => false}), models(Q)),
+    R = "declare A,B,C,F; F == (A && B && C)",
+    ?assertEqual(varp_tc:models(R, #{flat => false}), models(R)),
+    %% --flat-max-length: gates of at most N operands, chained; eight
+    %% operands in gates of three are 3+3+2 and then one of three; in gates of
+    %% four 4+4 and one of two
+    Eight = "declare A,B,C,D,E,F,G,H; A || B || C || D || E || F || G || H",
+    ?assertEqual(8 + 1, nvars(Eight)),
+    ?assertEqual(8 + 1 + 3, nvars(Eight, #{flat_max_length => 3})),
+    ?assertEqual(8 + 1 + 2, nvars(Eight, #{flat_max_length => 4})),
+    ?assertEqual(8 + 1 + 6, nvars(Eight, #{flat_max_length => 2})),
+    [?assertEqual(varp_tc:models(Eight, #{flat => false}), varp_tc:models(Eight, #{flat_max_length => N}))
+     || N <- [2, 3, 4, 7]],
+    ?assertEqual(varp_tc:models(And, #{flat => false}), varp_tc:models(And, #{flat_max_length => 2})),
+    %% --assoc shapes the gate: none is n+1 clauses and no inner
+    %% variable, left/right/balanced a chain or tree of binary gates
+    %% with n-2 inner variables; the models are the same, also for the
+    %% quantifier that any/all have always built
+    E8 = "declare P(i); [E i=1..8] P(i)",
+    [begin
+	 ?assertEqual(8 + 1, nvars(T, #{assoc => none})),
+	 ?assertEqual(8 + 1 + 6, nvars(T, #{assoc => left})),
+	 ?assertEqual(8 + 1 + 6, nvars(T, #{assoc => right})),
+	 ?assertEqual(8 + 1 + 6, nvars(T, #{assoc => balanced})),
+	 [?assertEqual(varp_tc:models(T, #{assoc => none}), varp_tc:models(T, #{assoc => A}))
+	  || A <- [left, right, balanced]]
+     end || T <- [Eight, E8]],
+    ?assertEqual(varp_tc:models(And, #{assoc => none}), varp_tc:models(And, #{assoc => balanced})).
+
 %% division by a constant: Y == Q*K + R, R < K instead of the divider
 const_divide_test() ->
     Check = fun(Decl, K) ->

@@ -514,7 +514,9 @@ underflow_test_() ->
 	F = #{ftz => true},
 	?assertEqual(0.0, vbj(D ++ "Z = X * Y; X == 1.0e-20 && Y == 1.0e-20", "Z", F)),
 	?assertEqual(0.0, vbj(D ++ "Z = X / Y; X == 1.0e-20 && Y == 1.0e20", "Z", F)),
-	?assertEqual(0.0, vbj(D ++ "Z = X * Y; X == 3.0e-39 && Y == 7.0", "Z", F)),
+	%% 3.0e-39 is subnormal, flushed: X == 0.0 holds for -0.0 too, and
+	%% then Z is -0.0; which model comes first depends on the search
+	?assertEqual(0.0, nz(vbj(D ++ "Z = X * Y; X == 3.0e-39 && Y == 7.0", "Z", F))),
 	%% a literal below the range is zero, either zero
 	?assertEqual(2, counts("declare X:32/float754; X == 1.0e-39", F)),
 	%% and that is an underflow, an exact tiny result too
@@ -541,7 +543,9 @@ sqrt_test_() ->
      {"binary32 against math:sqrt", {timeout, 600, fun() ->
 	[begin
 	     Want = f32(math:sqrt(f32(V))),
-	     ?assertEqual({V,Want}, {V,vbj(D ++ "Y = sqrt(X); X == " ++ float_to_list(V, [short]), "Y", #{})}),
+	     %% a literal below half the smallest subnormal is a zero, and
+	     %% X == 0.0 holds for -0.0 too, whose root is -0.0: either sign
+	     ?assertEqual({V,Want}, {V,nz(vbj(D ++ "Y = sqrt(X); X == " ++ float_to_list(V, [short]), "Y", #{}))}),
 	     <<B:32>> = <<V:32/float>>,
 	     ?assertEqual({V,Want}, {V,varp_float:to_float(varp_float:sqrt_bits(B, 8, 23), 8, 23)})
 	 end || V <- [2.0, 2.25, 0.1, 123456.789, 1.0e-30, 3.0e38, 1.0000001, 0.5,
@@ -833,3 +837,7 @@ print_test_() ->
 				 "declare X:32/float754; X == 1.0", "sat","bt"]),
 	?assertNotEqual(nomatch, string:find(Out2, "X=0x3f800000"))
      end}.
+
+%% -0.0 as 0.0
+nz(F) when F == 0 -> 0.0;
+nz(F) -> F.
