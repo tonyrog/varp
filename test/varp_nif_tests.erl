@@ -365,3 +365,22 @@ subst_rule_test() ->
     %% [!A/D] in the >= rule: 3A + !A >= 3 is 2A + 1 >= 3, A a fact
     ?assert(varp_nif:subst(Vp, -A, D)),
     ?assertEqual(true, varp_nif:value(Vp, A)).
+
+%% subscribe/2 reports every permanent binding to the caller,
+%% unsubscribe/1 stops it (a backjump that has blocked a model does so)
+unsubscribe_test() ->
+    Vp = varp_nif:new(#{}),
+    [A, B] = varp_circuit:vars(Vp, 2),
+    ok = varp_nif:subscribe(Vp, variable),
+    true = varp_nif:add_clause(Vp, [A]),
+    true = varp_nif:bcp(Vp),
+    receive {varp, Fact, _} -> ?assertEqual(A, Fact)
+    after 1000 -> error(no_report)
+    end,
+    ok = varp_nif:unsubscribe(Vp),
+    true = varp_nif:add_clause(Vp, [-B]),
+    true = varp_nif:bcp(Vp),
+    receive {varp, _, _} = M -> error({reported, M})
+    after 200 -> ok
+    end,
+    ?assertEqual(false, varp_nif:value(Vp, B)).

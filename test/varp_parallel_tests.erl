@@ -229,3 +229,36 @@ backtrack_assume_test() ->
     ?assertEqual({?DONE, 9}, Count([])),
     %% an empty cube is done with nothing, not inconsistent
     ?assertEqual({?DONE, 0}, Count([A, -A])).
+
+%% What a backjump instance reports as permanent bindings (the facts
+%% varp_parallel shares) must hold for the formula.  Once a model is
+%% blocked the instance searches the formula without it, so it stops
+%% reporting (varp_nif:unsubscribe): the facts of a full enumeration
+%% are the facts up to the first model and no more.  Before this a
+%% clone could refute a satisfiable formula with a fact a sibling found
+%% under its block clause (factor.varp n=1043 with par bj -n=20).
+shared_facts_sound_test() ->
+    Text = "declare X:4, Y:4; X*Y == 12 && X > 0",
+    {ok, _} = application:ensure_all_started(varp),
+    Facts = fun(Max) ->
+		    {Sections, _, F} = varp_tc:parse(Text, #{}),
+		    GOpts0 = varp:load_option_list([{print, false}, {undeclared, none}]),
+		    GOpts = varp:section_opts(Sections, GOpts0#{ meta => #{} }),
+		    Bs0 = varp_formula:new(GOpts),
+		    {{bool, Main}, Bs1} = varp_formula:build(F, Bs0),
+		    %% as varp:do_run does before the chain
+		    Bs = varp:set_global_timeout(Bs1#bs{ main = Main }, infinity),
+		    ok = varp_nif:subscribe(Bs#bs.vp, variable),
+		    {R, Ms, _} = varp:do(varp:parse_do([{satisfy, []}, {backjump, [{max, Max}]}]),
+					 [], Bs),
+		    is_list(Ms) orelse error({R, Ms}),
+		    {length(Ms), lists:sort(drain([]))}
+	    end,
+    {1, First} = Facts(1),
+    {6, All} = Facts(0),
+    ?assertEqual(First, All).
+
+drain(Acc) ->
+    receive {varp, Fact, _} -> drain([Fact | Acc])
+    after 100 -> Acc
+    end.

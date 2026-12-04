@@ -317,6 +317,7 @@ static void varp_unload(ErlNifEnv* env, void* priv_data);
     NIF( "use_clause",          2,  varp_use_clause ) \
     NIF( "bump",                3,  varp_bump )     \
     NIF( "subscribe",           2,  varp_subscribe ) \
+    NIF( "unsubscribe",         1,  varp_unsubscribe ) \
     NIF( "clauseset_size",      2,  varp_clauseset_size ) \
     NIF( "clauseset_offset",    2,  varp_clauseset_offset ) \
     NIF( "clauseset_offset",    3,  varp_clauseset_offset ) \
@@ -10508,6 +10509,28 @@ static ERL_NIF_TERM varp_subscribe(ErlNifEnv* env, int argc,
     }
     sp->flags = flags;
     dlist_insert_first(&vp->subs, sp);
+    return enif_make_ok(env);
+}
+
+//
+// unsubscribe(vp) -> ok: every subscription of the instance is gone,
+// nothing more is reported (a backjump that has blocked a model binds
+// under that block, which is nothing to tell the other instances)
+//
+static ERL_NIF_TERM varp_unsubscribe(ErlNifEnv* env, int argc,
+				     const ERL_NIF_TERM argv[])
+{
+    UNUSED(argc);
+    varp_t* vp;
+    subscription_t* sp;
+
+    if (!enif_get_resource(env, argv[0], varp_res, (void**) &vp))
+	return enif_make_badarg(env);
+    while ((sp = dlist_first(&vp->subs)) != NULL) {
+	enif_demonitor_process(env, vp, &sp->mon);
+	dlist_remove(&vp->subs, sp);
+	obj_free(&vp->sub_allocator, sp);
+    }
     return enif_make_ok(env);
 }
 

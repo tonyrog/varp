@@ -285,14 +285,23 @@ main(Bs,Param,MaxLearned,MR) ->
 		    varp_nif:pop(Bs#bs.vp, ?TOP_LEVEL),
 		    %% FIXME: DELTA is maybe not the correct place!?
 		    varp_circuit:clause(Bs#bs.vp, Block, ?DELTA),
+		    %% From here on the instance searches the formula
+		    %% without this model: what it binds at level 0 or
+		    %% learns holds for that, not for the formula, so it
+		    %% must not be shared (varp_parallel's subscription
+		    %% and clause ring; a clone that took such a "fact"
+		    %% could refute a satisfiable formula).  Imports are
+		    %% still sound.
+		    varp_nif:unsubscribe(Bs#bs.vp),
+		    Param1 = maps:remove(export, Param),
 		    %% we start with simple restart
 		    case MR#m.method of
 			collect ->
 			    MR1 = MR#m { n=N, ms = [Model|MR#m.ms] },
-			    init(Bs,Param,MaxLearned,MR1);
+			    init(Bs,Param1,MaxLearned,MR1);
 			count ->
 			    MR1 = MR#m { n=N },
-			    init(Bs,Param,MaxLearned,MR1)
+			    init(Bs,Param1,MaxLearned,MR1)
 		    end
 	    end
     end.

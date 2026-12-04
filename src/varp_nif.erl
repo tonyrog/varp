@@ -84,7 +84,7 @@
 -export([order_first/3, order_last/3]).
 -export([next_unbound/1, next_unbound/2]).
 -export([bump/3]).
--export([subscribe/2]).
+-export([subscribe/2, unsubscribe/1]).
 -export([clauseset_size/2]).
 -export([clauseset_offset/2, clauseset_offset/3]).
 -export([clauseset_sort/2]).
@@ -648,6 +648,12 @@ bump(_Vp,_Lit,Bump) when is_number(Bump) ->
 
 -spec subscribe(Vp::varp(), Event::subflag()|[subflag()]) -> ok.
 subscribe(_Vp,Event) when is_atom(Event) ->
+    ?nif_stub().
+
+%% every subscription of the instance is dropped: nothing more is
+%% reported to anyone
+-spec unsubscribe(Vp::varp()) -> ok.
+unsubscribe(_Vp) ->
     ?nif_stub().
 
 clause_info(_Vp,Index,_What)
