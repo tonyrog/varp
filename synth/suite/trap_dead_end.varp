@@ -1,0 +1,37 @@
+// bmcgen: counter=true cwidth=0 easy=0 hard=0 island_cycle=true island_size=3 islands=0 loop_len=3 loops=0 potential=0 property=reach seed=1 spine=6 trap_exit=potential trap_size=2 traps=2 width=12
+// expected: counterexample at k=6
+// states 11 (0 init, 6 goal), transitions 12
+//   0 -> 1  spine
+//   1 -> 2  spine
+//   2 -> 3  spine
+//   3 -> 4  spine
+//   4 -> 5  spine
+//   5 -> 6  spine
+//   1 -> 7  trap
+//   7 -> 8  trap
+//   8 -> 6  trap_exit  potential 3061
+//   0 -> 9  trap
+//   9 -> 10  trap
+//   10 -> 6  trap_exit  potential 3467
+//
+//     varp bmc <this file>
+//
+system synth {
+    state st:4, c:3;
+    input u:12, v:12;
+    init st == 0 && c == 0;
+    next
+        (st == 0 && 'st == 1 && 'c == c + 1) ||
+        (st == 1 && 'st == 2 && 'c == c + 1) ||
+        (st == 2 && 'st == 3 && 'c == c + 1) ||
+        (st == 3 && 'st == 4 && 'c == c + 1) ||
+        (st == 4 && 'st == 5 && 'c == c + 1) ||
+        (st == 5 && 'st == 6 && 'c == c + 1) ||
+        (st == 1 && 'st == 7 && 'c == c) ||
+        (st == 7 && 'st == 8 && 'c == c) ||
+        (st == 8 && 'st == 6 && u * v == 3061 && u > 1 && v > 1 && 'c == 6) ||
+        (st == 0 && 'st == 9 && 'c == c) ||
+        (st == 9 && 'st == 10 && 'c == c) ||
+        (st == 10 && 'st == 6 && u * v == 3467 && u > 1 && v > 1 && 'c == 6);
+    reach st == 6 && c == 6;
+}

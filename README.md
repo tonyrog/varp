@@ -358,6 +358,33 @@ equality rule with its guard, `x6 <-> +1 x1 +1 x2 = 1 ;` (`1 <->` when
 it holds outright).  The decided variables come last as `* x6 = 1`.
 It is for reading what `--ops pb` built, not for another solver.
 
+### Synthetic machines for bmc
+
+`synth/bmcgen.erl` generates transition systems with known answers,
+to try bmc ideas on and to get a feel for what makes a bound hard: a
+spine of transitions from the initial state to a goal state, loops
+hanging off it, islands of states nothing reachable leads to, guards
+on free inputs that are easy (`u == K`), hard (factor a composite) or
+potential (a shortcut to the goal guarded by factoring a prime: looks
+like a shorter path, can never be taken, must be refuted at every
+bound below the spine), traps (an easy step off the spine into a dead
+end whose only exit to the goal is a hard guard, a real shorter path
+that has to be factored, or a potential one, a reachable dead end to
+refute at every bound and in every induction step), and a step
+counter.  Every file says in its header what bmc should answer and at
+which k.
+
+    make -C synth suite     # the default suite into synth/suite
+    make -C synth run       # run it, one VM per file, compare
+    erl -noshell -pa synth -pa ebin -eval \
+      'bmcgen:main(["gen", "m.varp", "spine=8", "hard=2", "width=16"]), halt().'
+
+Knobs: `seed spine loops loop_len islands island_size island_cycle easy
+hard potential traps trap_size trap_exit width cwidth counter property`
+(`reach` or `invariant`).  An island with a cycle counts the step counter up, so
+its simple paths are long and k-induction needs k past them; `cwidth`
+sets how long.
+
 ### Remote runs
 
 A varp on another machine runs the command line for you:

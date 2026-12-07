@@ -1,0 +1,57 @@
+// bmcgen: counter=true cwidth=0 easy=3 hard=1 island_cycle=true island_size=3 islands=1 loop_len=3 loops=2 potential=2 property=reach seed=1 spine=8 trap_exit=potential trap_size=2 traps=0 width=9
+// expected: counterexample at k=8
+// states 18 (0 init, 8 goal), transitions 22
+//   0 -> 1  spine  easy 44
+//   1 -> 2  spine  easy 311
+//   2 -> 3  spine
+//   3 -> 4  spine  hard 7820
+//   4 -> 5  spine  easy 367
+//   5 -> 6  spine
+//   6 -> 7  spine
+//   7 -> 8  spine
+//   7 -> 9  loop
+//   9 -> 10  loop
+//   10 -> 11  loop
+//   11 -> 7  loop
+//   4 -> 12  loop
+//   12 -> 13  loop
+//   13 -> 14  loop
+//   14 -> 4  loop
+//   15 -> 16  island
+//   16 -> 17  island
+//   17 -> 8  island
+//   17 -> 15  island
+//   1 -> 8  shortcut  potential 433
+//   0 -> 8  shortcut  potential 499
+//
+//     varp bmc <this file>
+//
+system synth {
+    state st:5, c:4;
+    input u:9, v:9;
+    init st == 0 && c == 0;
+    next
+        (st == 0 && 'st == 1 && u == 44 && 'c == c + 1) ||
+        (st == 1 && 'st == 2 && u == 311 && 'c == c + 1) ||
+        (st == 2 && 'st == 3 && 'c == c + 1) ||
+        (st == 3 && 'st == 4 && u * v == 7820 && u > 1 && v > 1 && 'c == c + 1) ||
+        (st == 4 && 'st == 5 && u == 367 && 'c == c + 1) ||
+        (st == 5 && 'st == 6 && 'c == c + 1) ||
+        (st == 6 && 'st == 7 && 'c == c + 1) ||
+        (st == 7 && 'st == 8 && 'c == c + 1) ||
+        (st == 7 && 'st == 9 && 'c == c) ||
+        (st == 9 && 'st == 10 && 'c == c) ||
+        (st == 10 && 'st == 11 && 'c == c) ||
+        (st == 11 && 'st == 7 && 'c == c) ||
+        (st == 4 && 'st == 12 && 'c == c) ||
+        (st == 12 && 'st == 13 && 'c == c) ||
+        (st == 13 && 'st == 14 && 'c == c) ||
+        (st == 14 && 'st == 4 && 'c == c) ||
+        (st == 15 && 'st == 16 && 'c == c) ||
+        (st == 16 && 'st == 17 && 'c == c) ||
+        (st == 17 && 'st == 8 && 'c == c + 1) ||
+        (st == 17 && 'st == 15 && 'c == c + 1) ||
+        (st == 1 && 'st == 8 && u * v == 433 && u > 1 && v > 1 && 'c == 8) ||
+        (st == 0 && 'st == 8 && u * v == 499 && u > 1 && v > 1 && 'c == 8);
+    reach st == 8 && c == 8;
+}

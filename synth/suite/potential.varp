@@ -1,0 +1,27 @@
+// bmcgen: counter=true cwidth=0 easy=0 hard=0 island_cycle=true island_size=3 islands=0 loop_len=3 loops=0 potential=2 property=reach seed=1 spine=5 trap_exit=potential trap_size=2 traps=0 width=10
+// expected: counterexample at k=5
+// states 6 (0 init, 5 goal), transitions 7
+//   0 -> 1  spine
+//   1 -> 2  spine
+//   2 -> 3  spine
+//   3 -> 4  spine
+//   4 -> 5  spine
+//   3 -> 5  shortcut  potential 823
+//   2 -> 5  shortcut  potential 701
+//
+//     varp bmc <this file>
+//
+system synth {
+    state st:3, c:3;
+    input u:10, v:10;
+    init st == 0 && c == 0;
+    next
+        (st == 0 && 'st == 1 && 'c == c + 1) ||
+        (st == 1 && 'st == 2 && 'c == c + 1) ||
+        (st == 2 && 'st == 3 && 'c == c + 1) ||
+        (st == 3 && 'st == 4 && 'c == c + 1) ||
+        (st == 4 && 'st == 5 && 'c == c + 1) ||
+        (st == 3 && 'st == 5 && u * v == 823 && u > 1 && v > 1 && 'c == 5) ||
+        (st == 2 && 'st == 5 && u * v == 701 && u > 1 && v > 1 && 'c == 5);
+    reach st == 5 && c == 5;
+}

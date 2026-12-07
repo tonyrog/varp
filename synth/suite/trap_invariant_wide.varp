@@ -1,0 +1,21 @@
+// bmcgen: counter=true cwidth=0 easy=0 hard=0 island_cycle=true island_size=3 islands=0 loop_len=3 loops=0 potential=0 property=invariant seed=1 spine=0 trap_exit=potential trap_size=3 traps=1 width=18
+// expected: proved by induction (small k)
+// states 5 (0 init, 1 goal), transitions 4
+//   0 -> 2  trap
+//   2 -> 3  trap
+//   3 -> 4  trap
+//   4 -> 1  trap_exit  potential 256499
+//
+//     varp bmc <this file>
+//
+system synth {
+    state st:3, c:2;
+    input u:18, v:18;
+    init st == 0 && c == 0;
+    next
+        (st == 0 && 'st == 2) ||
+        (st == 2 && 'st == 3) ||
+        (st == 3 && 'st == 4) ||
+        (st == 4 && 'st == 1 && u * v == 256499 && u > 1 && v > 1);
+    invariant !(st == 1);
+}
