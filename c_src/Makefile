@@ -29,6 +29,10 @@ LIBS=
 VARP_NIF=$(PRIVDIR)/varp_nif.so
 VARP_EXEC=
 OBJS=$(CSOURCES:%.c=%.o)
+ifneq (, $(findstring Darwin,$(OS)))
+CFLAGS += -bundle
+LDFLAGS += -undefined dynamic_lookup
+endif
 endif
 
 VARP_DIR=$(realpath ..)
