@@ -130,7 +130,9 @@ typedef enum {
 #define PROPAGATION_COUNTER   7   // number of propgations
 #define DECISION_COUNTER      8   // number of decisions
 #define MARK_COUNTER          9   // number of marks
-#define NUM_COUNTERS 10
+#define LEARNT_COUNTER        10  // learnt clauses ever (gamma inserts)
+#define LEARNT_LITERAL_COUNTER 11 // their literals, for the mean length
+#define NUM_COUNTERS 12
 
 // #define COUNT(vp, cnt)
 #define COUNT(vp, cnt) vp->counter[(cnt)]++
@@ -955,6 +957,9 @@ DECL_ATOM(number_of_clauses);
 DECL_ATOM(number_of_conflicting_clauses);
 DECL_ATOM(number_of_dead_clauses);
 DECL_ATOM(number_of_learnt_clauses);
+DECL_ATOM(learnt_counter);
+DECL_ATOM(learnt_literal_counter);
+DECL_ATOM(number_of_fixed_variables);
 DECL_ATOM(number_of_subst_variables);
 DECL_ATOM(number_of_unbound_variables);
 DECL_ATOM(number_of_variables);
@@ -1095,6 +1100,9 @@ enum {
     STAT_NUMBER_OF_CLAUSES,
     STAT_NUMBER_OF_DEAD_CLAUSES,
     STAT_NUMBER_OF_LEARNT_CLAUSES,
+    STAT_LEARNT_COUNTER,
+    STAT_LEARNT_LITERAL_COUNTER,
+    STAT_NUMBER_OF_FIXED_VARIABLES,
     STAT_NUMBER_OF_SUBST_VARIABLES,
     STAT_NUMBER_OF_BOUND_VARIABLES,
     STAT_NUMBER_OF_UNBOUND_VARIABLES,
@@ -1135,6 +1143,9 @@ helem_t stat_elems[] =
     HELEM(ATOM(number_of_clauses), STAT_NUMBER_OF_CLAUSES),
     HELEM(ATOM(number_of_dead_clauses), STAT_NUMBER_OF_DEAD_CLAUSES),
     HELEM(ATOM(number_of_learnt_clauses), STAT_NUMBER_OF_LEARNT_CLAUSES),
+    HELEM(ATOM(learnt_counter), STAT_LEARNT_COUNTER),
+    HELEM(ATOM(learnt_literal_counter), STAT_LEARNT_LITERAL_COUNTER),
+    HELEM(ATOM(number_of_fixed_variables), STAT_NUMBER_OF_FIXED_VARIABLES),
     HELEM(ATOM(number_of_subst_variables), STAT_NUMBER_OF_SUBST_VARIABLES),
     HELEM(ATOM(number_of_bound_variables), STAT_NUMBER_OF_BOUND_VARIABLES),    
     HELEM(ATOM(number_of_unbound_variables), STAT_NUMBER_OF_UNBOUND_VARIABLES),
@@ -3673,6 +3684,10 @@ static cix_t clause_insert(varp_t* vp, int si, clause_t* cp, uint32_t hvalue)
 	return CLAUSE_NONE;
 
     vp->cnum[si]++;
+    if (si == GAMMA) {  // learnt: count for the statistics, never decremented
+	vp->counter[LEARNT_COUNTER]++;
+	vp->counter[LEARNT_LITERAL_COUNTER] += cp->size;
+    }
     set_clause(vp, cix, cp);
     if ((si != ALPHA) && vp->opt.hash) { // alphas are not hashed
 	if (clause_hash_insert(vp, cp) < 0)
@@ -8122,7 +8137,13 @@ static ERL_NIF_TERM varp_getstat(ErlNifEnv* env, int argc,
 	return enif_make_int(env, n);
     }
     case STAT_NUMBER_OF_LEARNT_CLAUSES:
-	return enif_make_int(env, vp->cnum[1]);
+	return enif_make_int(env, vp->cnum[GAMMA]);
+    case STAT_LEARNT_COUNTER:
+	return enif_make_uint64(env, vp->counter[LEARNT_COUNTER]);
+    case STAT_LEARNT_LITERAL_COUNTER:
+	return enif_make_uint64(env, vp->counter[LEARNT_LITERAL_COUNTER]);
+    case STAT_NUMBER_OF_FIXED_VARIABLES:  // bound at level 0, for good
+	return enif_make_int(env, vp->bnd[0].size);
     case STAT_NUMBER_OF_BOUND_VARIABLES:
 	return enif_make_int(env, get_num_bound(vp));
     case STAT_NUMBER_OF_SUBST_VARIABLES:
@@ -11236,6 +11257,9 @@ static int load_atoms(ErlNifEnv* env)
     LOAD_ATOM(number_of_conflicting_clauses);
     LOAD_ATOM(number_of_dead_clauses);
     LOAD_ATOM(number_of_learnt_clauses);
+    LOAD_ATOM(learnt_counter);
+    LOAD_ATOM(learnt_literal_counter);
+    LOAD_ATOM(number_of_fixed_variables);
     LOAD_ATOM(number_of_subst_variables);
     LOAD_ATOM(number_of_unbound_variables);
     LOAD_ATOM(number_of_variables);

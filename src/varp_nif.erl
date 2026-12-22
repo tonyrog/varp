@@ -159,6 +159,9 @@
 	number_of_clauses |
 	number_of_dead_clauses |
 	number_of_learnt_clauses |
+	learnt_counter |          %% learnt clauses ever, never decremented
+	learnt_literal_counter |  %% their literals (mean length)
+	number_of_fixed_variables | %% bound at level 0
 	number_of_bound_variables |
 	number_of_subst_variables |
 	number_of_unbound_variables |

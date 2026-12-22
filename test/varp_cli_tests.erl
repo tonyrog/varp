@@ -361,6 +361,7 @@ statistics_test_() ->
 	{0, Out} = varp_tc:cli(["--statistics", "true", "--statistics-interval", "0",
 				"--timeout", "30", "sat", "bj", "n=1043", File]),
 	?assertNotEqual(nomatch, string:find(Out, "conflicts (/s)")),
+	?assertNotEqual(nomatch, string:find(Out, "fixed level")),
 	?assertNotEqual(nomatch, string:find(Out, "stat:total")),
 	?assertNotEqual(nomatch, string:find(Out, "% 1\n")),
 	%% off by default: no stat lines

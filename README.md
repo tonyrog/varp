@@ -392,13 +392,18 @@ sets how long.
 `--statistics-interval` seconds (0 logs at every timeout check, about
 once a second) with the totals so far and the rate since the previous
 line for conflicts, learned clauses, propagations and decisions, the
-bound variables as a share of all, the decision level and the live
-clauses, and a `stat:total` line with the rates over the whole search
-at the end.  The clones of `par` tag their lines `[i]`.
+mean length of the clauses learned since the previous line, the bound
+and the fixed variables, the decision level and the live clauses, and
+a `stat:total` line with the rates over the whole search at the end.
+Fixed means bound at level 0 or substituted away, for good.  Both
+percentages leave out what the build fixed before the search began
+(the top-level bcp of the formula, and under bmc the unrolling of
+each step): they are shares of the variables the search had to work
+on.  The clones of `par` tag their lines `[i]`.
 
     $ varp --statistics true --ops pb bmc pilot.varp
-    stat:           time   conflicts (/s)     learned (/s)       props (/s)   decisions (/s)   bound level  clauses
-    stat:           1.0s         127 (97)         117 (93)      2.4M (1.9M)        581 (204)   35.4%     1     2.0M
+    stat:           time conflicts (/s)   learned (/s)     props (/s) decisions (/s)   len   bound   fixed level  clauses
+    stat:           1.0s        97 (63)        89 (61)    2.4M (1.6M)      566 (178)  12.4   21.3%    0.0%     9     1.8M
     ...
 
 ### Remote runs

@@ -350,8 +350,11 @@ incremental(KMin, KMax, Step, Trace, Print, Info, Kind, BjParam, As, GOpts) ->
 	Bs2 = varp_formula:build_assignment_defs(As, Bs1),
 	case assert_formula(Init, Bs2) of
 	    {true, Bs3} ->
-		istep(0, KMin, KMax, Step, Trace, Print, Info, Kind,
-		      BjParam, GOpts, Bs3);
+		varp:stat_start(Bs3),
+		Res = istep(0, KMin, KMax, Step, Trace, Print, Info, Kind,
+			    BjParam, GOpts, Bs3),
+		varp:stat_summary(element(3, Res)),
+		Res;
 	    {false, Bs3} ->
 		info(GOpts, Print, "bmc: no initial state\n", []),
 		result(Print, "% 0\n", []),
@@ -372,6 +375,7 @@ istep(K, KMin, KMax, Step, Trace, Print, Info, Kind, BjParam, GOpts, Bs) ->
     %% the transition into step K, permanent; the variables it creates
     %% are the ones saturate probes
     V0 = varp:get_number_of_variables(Bs#bs.vp),
+    varp:stat_build_begin(Bs),
     StepOk = case K of
 		 0 -> {true, Bs};
 		 _ -> assert_formula(varp_system:next_formula(Info, K), Bs)
@@ -391,6 +395,7 @@ istep(K, KMin, KMax, Step, Trace, Print, Info, Kind, BjParam, GOpts, Bs) ->
 		    varp:get_number_of_variables(Vp),
 		    varp_nif:rule_count(Vp)},
 	    {{bool,A}, Bs3} = varp_formula:build(Prop, Bs1),
+	    varp:stat_build_end(Bs3),
 	    Xref = varp_nif:getopt(Vp, xref),
 	    T0 = erlang:monotonic_time(),
 	    C0 = varp_nif:getstat(Vp, conflict_counter),

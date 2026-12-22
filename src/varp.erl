@@ -46,6 +46,7 @@
 -export([is_timeout/1]).
 -export([is_timeout_or_was_canceled/1]).
 -export([check_timeout_or_cancel/3]).
+-export([stat_start/1, stat_summary/1, stat_build_begin/1, stat_build_end/1]).
 -export([decision_clause/1, decision_clause/2]).
 -export([block_clause/1]).
 -export([format_error/1]).
@@ -556,8 +557,9 @@ global_options() ->
 	spec =>  {enum,[?BOOL]},
 	default => false,
 	description => "Log the search: a line per interval with conflicts/s, "
-		       "learned/s, propagations/s, decisions/s, bound variables, "
-		       "and totals at the end"
+		       "learned/s and their mean length, propagations/s, "
+		       "decisions/s, bound and fixed variables in percent of "
+		       "the ones the build left open, and totals at the end"
       },
      #{ long => "statistics-interval",
 	key => statistics_interval,
@@ -2257,14 +2259,21 @@ check_timeout_or_cancel(Bs, Counter, CheckInterval) ->
 %% parallel run logs its own lines (varp_parallel tags them).
 %%--------------------------------------------------------------------
 
--record(sc, { t, conflicts, learned, props, decisions }).
+-record(sc, { t, conflicts, learned, lits, props, decisions,
+	      nvars, bound, fixed }).
 
 stat_counters(#bs{ vp = Vp }) ->
     #sc{ t = erlang:monotonic_time(microsecond),
 	 conflicts = varp_nif:getstat(Vp, conflict_counter),
-	 learned = varp_nif:getstat(Vp, number_of_learnt_clauses),
+	 learned = varp_nif:getstat(Vp, learnt_counter),
+	 lits = varp_nif:getstat(Vp, learnt_literal_counter),
 	 props = varp_nif:getstat(Vp, number_of_propagations),
-	 decisions = varp_nif:getstat(Vp, decision_counter) }.
+	 decisions = varp_nif:getstat(Vp, decision_counter),
+	 nvars = get_number_of_variables(Vp),
+	 bound = varp_nif:getstat(Vp, number_of_bound_variables),
+	 %% fixed for good: bound at level 0 or substituted away
+	 fixed = varp_nif:getstat(Vp, number_of_fixed_variables) +
+	     varp_nif:getstat(Vp, number_of_subst_variables) }.
 
 stat_on(Bs) ->
     maps:get(statistics, Bs#bs.option, false) =:= true.
@@ -2275,7 +2284,13 @@ stat_start(Bs) ->
 	    C = stat_counters(Bs),
 	    put(stat_first, C),
 	    put(stat_last, C),
-	    stat_header();
+	    %% what the build fixed is given, not found: leave it out of
+	    %% the percentages
+	    put(stat_given, C#sc.fixed),
+	    case get(stat_header_done) of
+		true -> ok;
+		_ -> put(stat_header_done, true), stat_header()
+	    end;
 	false -> ok
     end.
 
@@ -2302,27 +2317,55 @@ stat_summary(Bs) ->
     case stat_on(Bs) andalso get(stat_first) of
 	First = #sc{} ->
 	    stat_line(Bs, "total", First, stat_counters(Bs)),
-	    erase(stat_first), erase(stat_last);
+	    erase(stat_first), erase(stat_last), erase(stat_given);
+	_ -> ok
+    end.
+
+%% A driver that grows the circuit between searches (bmc) brackets the
+%% build with these: what the build fixes is given, what the searches
+%% fixed so far stays found.
+stat_build_begin(Bs) ->
+    case stat_on(Bs) andalso get(stat_given) of
+	Given when is_integer(Given) ->
+	    put(stat_found, (stat_counters(Bs))#sc.fixed - Given);
+	_ -> ok
+    end.
+
+stat_build_end(Bs) ->
+    case stat_on(Bs) andalso get(stat_found) of
+	Found when is_integer(Found) ->
+	    put(stat_given, (stat_counters(Bs))#sc.fixed - Found),
+	    erase(stat_found);
 	_ -> ok
     end.
 
 stat_header() ->
-    io:format("~s~-11s ~8s ~16s ~16s ~16s ~16s ~7s ~5s ~8s\n",
+    io:format("~s~-11s ~8s ~14s ~14s ~14s ~14s ~5s ~7s ~7s ~5s ~8s\n",
 	      [stat_tag(), "stat:", "time", "conflicts (/s)", "learned (/s)",
-	       "props (/s)", "decisions (/s)", "bound", "level", "clauses"]).
+	       "props (/s)", "decisions (/s)", "len", "bound", "fixed",
+	       "level", "clauses"]).
 
+%% len is the mean length of the clauses learned since the previous
+%% line; bound and fixed are shares of the variables the build left
+%% open (the given ones are taken out of both numerator and denominator)
 stat_line(#bs{ vp = Vp }, What, #sc{ t = T0 } = A, #sc{ t = T1 } = B) ->
     Dt = max(1, T1 - T0) / 1.0e6,
     First = get(stat_first),
     Elapsed = (T1 - First#sc.t) / 1.0e6,
     Rate = fun(F) -> stat_rate(element(F, B) - element(F, A), Dt, element(F, B)) end,
-    Nvars = max(1, get_number_of_variables(Vp)),
-    Bound = varp_nif:getstat(Vp, number_of_bound_variables),
+    Len = case B#sc.learned - A#sc.learned of
+	      0 -> "-";
+	      DL -> io_lib:format("~.1f", [(B#sc.lits - A#sc.lits) / DL])
+	  end,
+    Given = min(get(stat_given), B#sc.fixed),
+    Open = max(1, B#sc.nvars - Given),
     Live = varp_nif:getstat(Vp, number_of_clauses) - varp_nif:getstat(Vp, number_of_dead_clauses),
-    io:format("~s~-11s ~7.1fs ~16s ~16s ~16s ~16s ~6.1f% ~5w ~8s\n",
+    io:format("~s~-11s ~7.1fs ~14s ~14s ~14s ~14s ~5s ~6.1f% ~6.1f% ~5w ~8s\n",
 	      [stat_tag(), "stat:" ++ What, Elapsed,
 	       Rate(#sc.conflicts), Rate(#sc.learned), Rate(#sc.props), Rate(#sc.decisions),
-	       100 * Bound / Nvars, varp_nif:level(Vp), stat_human(Live)]).
+	       Len, 100 * max(0, B#sc.bound - Given) / Open,
+	       100 * max(0, B#sc.fixed - Given) / Open,
+	       varp_nif:level(Vp), stat_human(Live)]).
 
 %% "1234 (567/s)" with the total so far, compact
 stat_rate(Delta, Dt, Total) ->
