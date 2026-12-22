@@ -150,7 +150,8 @@ search. Follow one with `bt` or `bj`:
     --icase, -i <bool>         case insensitive keywords/variables (false)
     --gui <bool>               start the GUI                       (false)
     --starexec <bool>          report in starexec format           (false)
-    --statistics <bool>        show counters                       (false)
+    --statistics <bool>        log the search: rates per second    (false)
+    --statistics-interval <s>  seconds between statistics lines     (1.0)
     --sharing <bool>           build an equal subexpression once   (true)
     --flat <bool>              a chain of || or && as one gate      (true)
     --flat-max-length <N>      operands per gate under --flat, 0=all (0)
@@ -384,6 +385,21 @@ hard potential traps trap_size trap_exit width cwidth counter property`
 (`reach` or `invariant`).  An island with a cycle counts the step counter up, so
 its simple paths are long and k-induction needs k past them; `cwidth`
 sets how long.
+
+### Watching a search
+
+`--statistics true` logs the search while it runs: a line every
+`--statistics-interval` seconds (0 logs at every timeout check, about
+once a second) with the totals so far and the rate since the previous
+line for conflicts, learned clauses, propagations and decisions, the
+bound variables as a share of all, the decision level and the live
+clauses, and a `stat:total` line with the rates over the whole search
+at the end.  The clones of `par` tag their lines `[i]`.
+
+    $ varp --statistics true --ops pb bmc pilot.varp
+    stat:           time   conflicts (/s)     learned (/s)       props (/s)   decisions (/s)   bound level  clauses
+    stat:           1.0s         127 (97)         117 (93)      2.4M (1.9M)        581 (204)   35.4%     1     2.0M
+    ...
 
 ### Remote runs
 

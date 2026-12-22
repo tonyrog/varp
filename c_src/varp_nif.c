@@ -7890,6 +7890,7 @@ static ERL_NIF_TERM varp_nbcp(ErlNifEnv* env, int argc,
 	goto bcp;
 next:
     xp = vindex_l(vp, x1);
+    COUNT(vp, DECISION_COUNTER);
     vp->bnd[level].decision = xp;
     vp->bnd[level].t = uSET;
     vp->bnd[level].value = decide_phase(vp, xp);    

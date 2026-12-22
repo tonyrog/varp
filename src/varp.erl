@@ -555,7 +555,15 @@ global_options() ->
 	key => statistics,
 	spec =>  {enum,[?BOOL]},
 	default => false,
-	description => "Show counter statistics"
+	description => "Log the search: a line per interval with conflicts/s, "
+		       "learned/s, propagations/s, decisions/s, bound variables, "
+		       "and totals at the end"
+      },
+     #{ long => "statistics-interval",
+	key => statistics_interval,
+	spec => float,
+	default => 1.0,
+	description => "Seconds between statistics lines (0: every check)"
       },
       #{ long => "help",
 	 short => "h",
@@ -1378,7 +1386,9 @@ do_run_(Do, Assignments, Formula, GOpts) ->
     Timeout = maps:get(timeout, GOpts, infinity),
     Bs1 = set_global_timeout(Bs, Timeout),
     Bs2 = Bs1#bs { main = Main },
+    stat_start(Bs2),
     {R,Acc,Bs3} = do(Do,[],Bs2),
+    stat_summary(Bs3),
     Method = method(Do),
     case Bs2#bs.proof_fd of
 	undefined -> ok;
@@ -2230,9 +2240,104 @@ check_timeout_or_cancel(Bs, Counter, CheckInterval) ->
 	    false;
        Time1 - Time0 >= CheckInterval ->
 	    counters:put(Bs#bs.counters,Counter,Time1),
+	    stat_progress(Bs),
 	    is_timeout_or_was_canceled(Bs);
        true ->
 	    false
+    end.
+
+%%--------------------------------------------------------------------
+%% --statistics: the search logged as it runs.  The search plugins
+%% check for timeout every second (check_timeout_or_cancel), and that
+%% is where a line is written, when --statistics-interval seconds have
+%% passed since the last one: the rates since the previous line, the
+%% bound variables as a share of all, the level and the live clauses.
+%% A summary with the rates over the whole search comes at the end.
+%% The state lives in the process dictionary, so every clone of a
+%% parallel run logs its own lines (varp_parallel tags them).
+%%--------------------------------------------------------------------
+
+-record(sc, { t, conflicts, learned, props, decisions }).
+
+stat_counters(#bs{ vp = Vp }) ->
+    #sc{ t = erlang:monotonic_time(microsecond),
+	 conflicts = varp_nif:getstat(Vp, conflict_counter),
+	 learned = varp_nif:getstat(Vp, number_of_learnt_clauses),
+	 props = varp_nif:getstat(Vp, number_of_propagations),
+	 decisions = varp_nif:getstat(Vp, decision_counter) }.
+
+stat_on(Bs) ->
+    maps:get(statistics, Bs#bs.option, false) =:= true.
+
+stat_start(Bs) ->
+    case stat_on(Bs) of
+	true ->
+	    C = stat_counters(Bs),
+	    put(stat_first, C),
+	    put(stat_last, C),
+	    stat_header();
+	false -> ok
+    end.
+
+stat_progress(Bs) ->
+    case stat_on(Bs) andalso get(stat_last) of
+	Last = #sc{} ->
+	    Now = stat_counters(Bs),
+	    Interval = maps:get(statistics_interval, Bs#bs.option, 1),
+	    case (Now#sc.t - Last#sc.t) / 1.0e6 >= Interval of
+		true ->
+		    put(stat_last, Now),
+		    stat_line(Bs, "", Last, Now);
+		false -> ok
+	    end;
+	_ ->
+	    %% a clone, or a search outside do_run: start here
+	    case stat_on(Bs) of
+		true -> stat_start(Bs);
+		false -> ok
+	    end
+    end.
+
+stat_summary(Bs) ->
+    case stat_on(Bs) andalso get(stat_first) of
+	First = #sc{} ->
+	    stat_line(Bs, "total", First, stat_counters(Bs)),
+	    erase(stat_first), erase(stat_last);
+	_ -> ok
+    end.
+
+stat_header() ->
+    io:format("~s~-11s ~8s ~16s ~16s ~16s ~16s ~7s ~5s ~8s\n",
+	      [stat_tag(), "stat:", "time", "conflicts (/s)", "learned (/s)",
+	       "props (/s)", "decisions (/s)", "bound", "level", "clauses"]).
+
+stat_line(#bs{ vp = Vp }, What, #sc{ t = T0 } = A, #sc{ t = T1 } = B) ->
+    Dt = max(1, T1 - T0) / 1.0e6,
+    First = get(stat_first),
+    Elapsed = (T1 - First#sc.t) / 1.0e6,
+    Rate = fun(F) -> stat_rate(element(F, B) - element(F, A), Dt, element(F, B)) end,
+    Nvars = max(1, get_number_of_variables(Vp)),
+    Bound = varp_nif:getstat(Vp, number_of_bound_variables),
+    Live = varp_nif:getstat(Vp, number_of_clauses) - varp_nif:getstat(Vp, number_of_dead_clauses),
+    io:format("~s~-11s ~7.1fs ~16s ~16s ~16s ~16s ~6.1f% ~5w ~8s\n",
+	      [stat_tag(), "stat:" ++ What, Elapsed,
+	       Rate(#sc.conflicts), Rate(#sc.learned), Rate(#sc.props), Rate(#sc.decisions),
+	       100 * Bound / Nvars, varp_nif:level(Vp), stat_human(Live)]).
+
+%% "1234 (567/s)" with the total so far, compact
+stat_rate(Delta, Dt, Total) ->
+    io_lib:format("~s (~s)", [stat_human(Total), stat_human(round(Delta / Dt))]).
+
+stat_human(N) when N < 10000 -> integer_to_list(N);
+stat_human(N) when N < 1000000 -> io_lib:format("~wk", [N div 1000]);
+stat_human(N) when N < 10000000 -> io_lib:format("~.1fM", [N / 1000000]);
+stat_human(N) -> io_lib:format("~wM", [N div 1000000]).
+
+%% a parallel clone tags its lines with its number
+stat_tag() ->
+    case get(stat_clone) of
+	undefined -> "";
+	I -> io_lib:format("[~w] ", [I])
     end.
 
 is_timeout_or_was_canceled(Bs) ->

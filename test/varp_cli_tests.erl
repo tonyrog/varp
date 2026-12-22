@@ -353,3 +353,17 @@ order_bound_first_test_() ->
 	     [Line3|_] = [L || L <- string:split(Out3, "\n", all), string:prefix(L, "P(") =/= nomatch],
 	     ?assertEqual("P(20) P(21)", string:slice(Line3, 0, 11))
      end}.
+
+%% --statistics logs the search: a header, lines with rates, a total
+statistics_test_() ->
+    {timeout, 120, fun() ->
+	File = filename:join([varp_tc:top(), "formulas", "varp", "factor.varp"]),
+	{0, Out} = varp_tc:cli(["--statistics", "true", "--statistics-interval", "0",
+				"--timeout", "30", "sat", "bj", "n=1043", File]),
+	?assertNotEqual(nomatch, string:find(Out, "conflicts (/s)")),
+	?assertNotEqual(nomatch, string:find(Out, "stat:total")),
+	?assertNotEqual(nomatch, string:find(Out, "% 1\n")),
+	%% off by default: no stat lines
+	{0, Out2} = varp_tc:cli(["--timeout", "30", "sat", "bj", "n=1043", File]),
+	?assertEqual(nomatch, string:find(Out2, "stat:"))
+    end}.

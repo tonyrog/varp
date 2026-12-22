@@ -615,6 +615,7 @@ output_models(_Bs, _BsW, _Count) ->
 clone(I, N, Bs, Param, Chain0, Seed, Dist, Driver, Ref, Mode) ->
     process_flag(trap_exit, false),
     put(distributor, Dist),
+    put(stat_clone, I),     %% --statistics lines say which clone
     Chain = offset_chain(segment_chain(Chain0, I, N, Dist), I),
     W = Bs#bs.vp,
     varp_nif:setopt(W, seed, Seed),
