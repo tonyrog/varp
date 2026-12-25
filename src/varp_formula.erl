@@ -2393,18 +2393,57 @@ none(X,As,Bs) ->
 one(A,Bs) -> one(undefined,A,Bs).
 one(X,As, Bs) -> eqk(1,X,As,Bs).
 
-sum(As, Bs) ->
-    sum(undefined,As,Bs).
-
+%% [SUM](A,B,...) and [SUM i=..] F.  As a chain of binary adders
+%% every partial sum is a bit wider than the widest operand so far,
+%% so n operands of w bits build adders of w+1, w+2, ... w+n-1 bits:
+%% quadratic, and twenty booleans cost 1800 clauses.  The column sum
+%% (--sum-column, varp_circuit:signed_sum) puts every bit of every
+%% operand in the column of its weight and reduces the columns with
+%% full adders, so the result is exactly as wide as the largest sum
+%% and there are no partial results at all: twenty booleans are 15
+%% full adders.  The operands must be integer vectors (bool, uint,
+%% int, bit; an int's top bit has a negative weight); fixed point and
+%% floats take the chain.  The sum is exact: no carry, no overflow.
 sum(X,[],Bs) -> {V, Bs1} = const_vector(uint,0,1,Bs), set(X,V,Bs1);
 sum(X, [A], Bs) -> set(X,A,Bs);
-sum(X, [A|As], Bs) ->
+sum(X, As, Bs) ->
+    case maps:get(sum_column, Bs#bs.option, true) andalso sum_terms(As, []) of
+	false ->
+	    sum_chain(X, As, Bs);
+	Terms ->
+	    Vp = Bs#bs.vp,
+	    V = varp_circuit:signed_sum(Vp, Terms, 0),
+	    varp_arith:set_status(Vp, false, varp_nif:getopt(Vp, carry)),
+	    varp_arith:set_overflow(Vp, element(1, V), false, false,
+				    varp_nif:getopt(Vp, overflow)),
+	    set(X, V, Bs)
+    end.
+
+%% the {Weight, Literal} terms of integer operands, or false
+sum_terms([], Acc) ->
+    Acc;
+sum_terms([{bool,L}|As], Acc) ->
+    sum_terms(As, [{1, L}|Acc]);
+sum_terms([{T,_N,Bits}|As], Acc) when T =:= uint; T =:= bit ->
+    sum_terms(As, bit_terms(Bits, 1, Acc));
+sum_terms([{int,N,Bits}|As], Acc) ->
+    {Low, [Sign]} = lists:split(N - 1, Bits),
+    sum_terms(As, [{-(1 bsl (N - 1)), Sign}|bit_terms(Low, 1, Acc)]);
+sum_terms(_, _Acc) ->
+    false.
+
+bit_terms([], _W, Acc) -> Acc;
+bit_terms([B|Bs], W, Acc) -> bit_terms(Bs, W bsl 1, [{W, B}|Acc]).
+
+sum_chain(X,[],Bs) -> {V, Bs1} = const_vector(uint,0,1,Bs), set(X,V,Bs1);
+sum_chain(X, [A], Bs) -> set(X,A,Bs);
+sum_chain(X, [A|As], Bs) ->
     {X1,Bs1} = sum_(As,Bs),
     operation2('add', X, A, X1, Bs1).
 
 sum_([Y], Bs) -> {Y, Bs};
 sum_([Y|Ys], Bs) ->
-    {Yn,Bs1} = sum(Ys,Bs),
+    {Yn,Bs1} = sum_chain(undefined,Ys,Bs),
     operation2('add', Y, Yn, Bs1).
 
 

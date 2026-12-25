@@ -155,6 +155,7 @@ search. Follow one with `bt` or `bj`:
     --sharing <bool>           build an equal subexpression once   (true)
     --flat <bool>              a chain of || or && as one gate      (true)
     --flat-max-length <N>      operands per gate under --flat, 0=all (0)
+    --sum-column <bool>        [SUM] as one column adder tree      (true)
     --version, -V              print the version
     --help, -h[=<plugin>]      this, or a plugin's options
     --lib <dir>                circuit library, <name>.varp loaded on use;
@@ -284,6 +285,17 @@ alike: `none` is the n-ary gate, `left` and `right` a chain of binary
 gates, `balanced` a tree.  The shape of the circuit changes the proof
 more than one would like; phase saving (`--use-phase`, on by default)
 evens most of it out, and `par` can give its clones different shapes.
+
+`[SUM](A,B,...)` and `[SUM i=..] F` are one column adder tree
+(`--sum-column`): every bit of every operand goes in the column of
+its weight, an int's top bit with a negative weight, and the columns
+are reduced with full adders, so the result is exactly as wide as the
+largest sum and there are no partial results.  The chain of binary
+adders it replaces grows a bit per operand, so twenty booleans cost
+1807 clauses as a chain and 282 as columns, eight bytes 1129 against
+934.  Fixed point and float operands still take the chain, and so
+does `--sum-column false`, for comparison.  The sum is exact: no
+carry, no overflow.
 
 Division by a constant is not a divider.  `X / 8` and `X % 8` are
 wiring; for another constant `K` the quotient and remainder are new

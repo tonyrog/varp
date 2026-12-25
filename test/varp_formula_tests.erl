@@ -574,6 +574,42 @@ nvars(Text) ->
     {_, _, Bs} = varp_tc:run(Text, [{satisfy,[]}]),
     varp:get_number_of_variables(Bs#bs.vp).
 
+%% --sum-column: [SUM] as one column adder tree (varp_circuit:signed_sum)
+%% instead of a chain of binary adders; the models are the same for
+%% every operand kind, and the circuit is smaller
+sum_column_test_() ->
+    {timeout, 120, fun() ->
+	Chain = #{sum_column => false},
+	Same = fun(T) -> ?assertEqual(varp_tc:models(T, Chain), models(T)) end,
+	B20 = "declare P(1..20); [SUM i=1..20] P(i) == 10",
+	?assertEqual(184756, count(B20)),
+	?assert(nvars(B20) < nvars(B20, Chain) div 3),
+	[Same(T) || T <- ["declare A,B,C,D,E; [SUM](A,B,C,D,E) == 2",
+			  "declare A,B,C,D,E; [SUM](A,B,C) + 1 == [SUM](C,D,E)",
+			  "declare A, X:4; [SUM](A, X) == 5",
+			  "declare X:3, Y:3, Z:3; [SUM](X,Y,Z) == 9",
+			  "declare X:3, Y:3, Z:3; [SUM](X,Y,Z,5) == 14",
+			  "declare P(1..6); [SUM i=1..6] P(i) == 3",
+			  "declare P(1..5); ([SUM i=1..5] P(i)) * 2 == 6",
+			  "declare P(1..5); [SUM i=1..5, i != 3] P(i) < 2",
+			  "declare X(1..4):3; [SUM i=1..4] X(i) == 7",
+			  %% signed operands: the top bit weighs -2^(n-1)
+			  "declare X:3/signed, Y:3/signed, Z:3/signed; [SUM](X,Y,Z) == -5",
+			  "declare X:3/signed, Y:4; [SUM](X,Y) == -2",
+			  "declare X:3/signed, Y:4, Z:5/signed; [SUM](X,Y,Z) == 3",
+			  "declare X:3/signed, Y:3/signed; [SUM](X,Y) >= 0",
+			  "declare X(1..3):2/signed; [SUM i=1..3] X(i) == -6",
+			  %% a boolean in the quantifier body counts 0/1
+			  "declare P(1..4), X:2; [SUM i=1..4] (P(i) && X == i) == 1",
+			  %% fixed point takes the chain either way
+			  "declare X:8/fixpoint(4), Y:8/fixpoint(4); [SUM](X,Y) == 1.5 && X == 0.5"]],
+	%% the value of the sum, and under pb the same models
+	?assertEqual(13, v("declare S:6, X:3/signed, Y:4; X == -2 && Y == 15 && S == [SUM](X,Y)", "S")),
+	?assertEqual(-9, v("declare S:6/signed, X:3/signed, Y:3/signed, Z:3/signed; X == -4 && Y == -3 && Z == -2 && S == [SUM](X,Y,Z)", "S")),
+	?assertEqual(varp_tc:models("declare X:3, Y:3, Z:3; [SUM](X,Y,Z) == 9", #{ops => pb}),
+		     models("declare X:3, Y:3, Z:3; [SUM](X,Y,Z) == 9"))
+    end}.
+
 wrap_test() ->
     ?assertEqual(-56, v("declare X:8/signed, Y:8/signed; X == 100 && Y == wrap(X + X)", "Y")),
     ?assertEqual(-56, v("declare X:8/signed, Y:8/signed; X == 100 && Y == wrap(X + X, 8/signed)", "Y")),

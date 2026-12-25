@@ -520,6 +520,13 @@ global_options() ->
 	 default => true,
 	 description => "Build a chain of || (of &&) as one n-ary gate."
        },
+      #{ long => "sum-column",
+	 key => sum_column,
+	 spec =>  {enum,[?BOOL]},
+	 default => true,
+	 description => "Build [SUM] as one column adder tree, as wide as "
+			"the largest sum, instead of a chain of adders."
+       },
       #{ long => "flat-max-length",
 	 key => flat_max_length,
 	 spec =>  integer,
