@@ -661,6 +661,9 @@ prints a counterexample as a trace, one row per step:
                                      the fewest giving two per clone)
                 --split <bool>       queue empty: a clone gives half of
                                      its cube to an idle one (bj)  (true)
+                --split-age <S>      seconds a clone must have held its
+                                     cube before it is asked to split
+                                                                    (1.0)
                 --share-len <N>      learned clauses up to this length go
                                      to the other clones, imported at a
                                      restart (0: none)              (8)
@@ -691,7 +694,7 @@ and a clone that refutes the formula at level 0 ends it all at once.
 The part of the chain before the search (`order`, `saturate`) runs
 once in every clone. `order --first` before `parallel` picks the cube
 variables. When the queue runs dry a clone that has held its cube for
-a second or more gives half of it to an idle clone (`--split`): its
+`--split-age` seconds or more gives half of it to an idle clone (`--split`): its
 cube C and its first decision d become C and d for itself and C and
 not d for the other, so the halves are disjoint and the counts still
 add up; `--cubes auto` starts with the fewest variables that give two

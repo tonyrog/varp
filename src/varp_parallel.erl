@@ -70,11 +70,12 @@
 %% none this round; timer: a retry is scheduled; split: --split;
 %% nsplit: how many halves came back
 -record(cq, {queue, acc, max, busy = #{}, waiting = [], asked = none,
-	     refused = [], timer = false, split = true, nsplit = 0}).
-%% a clone that has held its cube shorter than this (ms) is not asked
-%% to split: the cube may be about to finish, and a half taken from a
-%% search that has barely begun is as cold as the whole
--define(SPLIT_MIN_AGE, 1000).
+	     refused = [], timer = false, split = true, split_age = 1000,
+	     nsplit = 0}).
+%% a clone that has held its cube shorter than split_age (ms,
+%% --split-age) is not asked to split: the cube may be about to
+%% finish, and a half taken from a search that has barely begun is as
+%% cold as the whole
 -define(SPLIT_RETRY, 200).
 
 -record(ring, {tab, seq, len}).
@@ -131,6 +132,13 @@ options() ->
 	default => true,
 	description => "Cube mode: when the queue is empty, a clone with a cube "
 		       "gives half of it to an idle clone (backjump only)."
+      },
+     #{ long => "split-age",
+	key => split_age,
+	spec => float,
+	default => 1.0,
+	description => "Cube mode: seconds a clone must have held its cube "
+		       "before it is asked to split it."
       },
      #{ long => "share-len",
 	key => share_len,
@@ -224,7 +232,8 @@ run_clones(Bs, Param, Chain, N, Mode, Ref, Seed0, Share) ->
 		     wait_result(Bs, Ref, Dist, Clones, []);
 		 {cubes, Cubes0, Max} ->
 		     Q = #cq{queue = Cubes0, max = Max, acc = acc0(Vp),
-			     split = maps:get(split, Param)},
+			     split = maps:get(split, Param),
+			     split_age = round(1000 * maps:get(split_age, Param))},
 		     wait_cubes(Bs, Ref, Dist, Clones, Q, [])
 	     end,
     T1 = erlang:monotonic_time(millisecond),
@@ -609,7 +618,7 @@ request_split(Q = #cq{busy = Busy, refused = Refused, waiting = Waiting}, Ref) -
     T = ms_now(),
     Candidates = lists:sort([{T0, Pid} || {Pid, T0} <- maps:to_list(Busy),
 					   not lists:member(Pid, Refused),
-					   T - T0 >= ?SPLIT_MIN_AGE]),
+					   T - T0 >= Q#cq.split_age]),
     case Candidates of
 	[{_, Pid}|_] ->
 	    Pid ! {split, Ref},

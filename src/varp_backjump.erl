@@ -189,19 +189,36 @@ run_(Bs, Param) ->
 init(Bs, Param, MaxLearned, MR) ->
     0 = varp_nif:level(Bs#bs.vp),
     case assume(Bs, Param) of
-	true ->
-	    %% the first real decision is on the level above this one
-	    put(bj_assume_level, varp_nif:level(Bs#bs.vp)),
-	    timeout_or_cancel(Bs, Param, MaxLearned, MR);
+	true -> timeout_or_cancel(Bs, Param, MaxLearned, MR);
 	false -> assumptions_failed(Bs, Param, MR)
     end.
 
-%% Assumptions (used by bmc): literals decided on levels of their own
-%% before the search proper, and again after every jump below them.
-%% A learned clause never depends on them, so the clause database can
-%% be reused with other assumptions afterwards.
+%% Assumptions (used by bmc and by varp_parallel's cubes): literals
+%% decided on levels of their own before the search proper, and again
+%% after every jump below them.  A learned clause never depends on
+%% them, so the clause database can be reused with other assumptions
+%% afterwards.  They are always the lowest levels, so a conflict while
+%% deciding one means there is no model under them (the levels kept
+%% hold nothing but assumptions and what they imply).  The first real
+%% decision is on the level above them: bj_assume_level, kept up to
+%% date here whenever an assumption had to be decided again (fewer
+%% levels when a learned clause or a fact implies one of them).
 assume(Bs, Param) ->
-    assume_(Bs#bs.vp, maps:get(assume, Param, [])).
+    Vp = Bs#bs.vp,
+    Assume = maps:get(assume, Param, []),
+    case lists:any(fun(L) -> varp_nif:value(Vp, L) =:= undefined end, Assume) of
+	false when Assume =:= [] ->
+	    put(bj_assume_level, 0),
+	    true;
+	false ->
+	    %% all in place (or false, found below): nothing to redo
+	    assume_(Vp, Assume);
+	true ->
+	    case assume_(Vp, Assume) of
+		true -> put(bj_assume_level, varp_nif:level(Vp)), true;
+		false -> false
+	    end
+    end.
 
 assume_(_Vp, []) ->
     true;
@@ -441,14 +458,22 @@ main_bcp(Bs,Param,Level,MaxLearned,MR) ->
 %% facts (permanent bindings) found elsewhere, handed over by an
 %% import fun in Param (varp_parallel): they go in at level 0, which
 %% is a restart; a fact that is false here means the formula has no
-%% models at all
+%% models at all.  An import pops the assumptions (a cube) too, so
+%% they are decided again before the search goes on: without that the
+%% search would run outside its cube until the next conflict, and
+%% then take a conflict on re-deciding them for an empty cube.
 restart(Bs,Param,MaxLearned,MR) ->
     case import(Bs, Param) of
 	ok ->
-	    %% half the cube may have gone away: the search goes on as
-	    %% it stands, under the other half
-	    Param1 = split(Bs, Param, MR),
-	    restart_(Bs,Param1,MaxLearned,MR);
+	    case assume(Bs, Param) of
+		true ->
+		    %% half the cube may have gone away: the search
+		    %% goes on as it stands, under the other half
+		    Param1 = split(Bs, Param, MR),
+		    restart_(Bs,Param1,MaxLearned,MR);
+		false ->
+		    assumptions_failed(Bs, Param, MR)
+	    end;
 	false ->
 	    varp_nif:pop(Bs#bs.vp, ?TOP_LEVEL),
 	    display_stat(Bs,Param),

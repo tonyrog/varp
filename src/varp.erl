@@ -2300,7 +2300,10 @@ stat_progress(Bs) ->
 	Last = #sc{} ->
 	    Now = stat_counters(Bs),
 	    Interval = maps:get(statistics_interval, Bs#bs.option, 1),
-	    case (Now#sc.t - Last#sc.t) / 1.0e6 >= Interval of
+	    %% the plugins call this once a second of their own clock:
+	    %% a little slack, or a check just short of the interval
+	    %% skips a line and the first one comes at 2 s
+	    case (Now#sc.t - Last#sc.t) / 1.0e6 >= 0.95 * Interval of
 		true ->
 		    put(stat_last, Now),
 		    stat_line(Bs, "", Last, Now);

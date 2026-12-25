@@ -213,6 +213,22 @@ cubes_split_test_() ->
 	?assertNotEqual(nomatch, string:find(Out2, "% 0\n"))
     end}.
 
+%% a fact imported from another clone pops the instance to level 0:
+%% the cube must be decided again before the search goes on, or the
+%% clone searches outside its cube and later declares it empty.  The
+%% factoring instance has one model and shares hundreds of facts, so
+%% it lost the model nearly every time (with and without --split)
+cubes_shared_facts_test_() ->
+    {timeout, 300, fun() ->
+	P = filename:join(varp_tc:formula_dir("varp"), "factor.varp"),
+	[begin
+	     {0, Out} = varp_tc:cli(["--timeout", "120", "sat", "parallel", "--clones", "2",
+				     "--cubes", "1", "--split", Split, "bj", "n=47053", P]),
+	     ?assertNotEqual(nomatch, string:find(Out, "F1=223,F2=211")),
+	     ?assertNotEqual(nomatch, string:find(Out, "% 1\n"))
+	 end || Split <- ["true", "false"]]
+    end}.
+
 %% the first model wins, whichever cube it is in
 cubes_sat_test() ->
     F = "(A || B) && (!A || C) && (!B || !C) && (C || D) && !D",
