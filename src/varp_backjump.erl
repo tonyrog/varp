@@ -189,7 +189,10 @@ run_(Bs, Param) ->
 init(Bs, Param, MaxLearned, MR) ->
     0 = varp_nif:level(Bs#bs.vp),
     case assume(Bs, Param) of
-	true -> timeout_or_cancel(Bs, Param, MaxLearned, MR);
+	true ->
+	    %% the first real decision is on the level above this one
+	    put(bj_assume_level, varp_nif:level(Bs#bs.vp)),
+	    timeout_or_cancel(Bs, Param, MaxLearned, MR);
 	false -> assumptions_failed(Bs, Param, MR)
     end.
 
@@ -442,7 +445,10 @@ main_bcp(Bs,Param,Level,MaxLearned,MR) ->
 restart(Bs,Param,MaxLearned,MR) ->
     case import(Bs, Param) of
 	ok ->
-	    restart_(Bs,Param,MaxLearned,MR);
+	    %% half the cube may have gone away: the search goes on as
+	    %% it stands, under the other half
+	    Param1 = split(Bs, Param, MR),
+	    restart_(Bs,Param1,MaxLearned,MR);
 	false ->
 	    varp_nif:pop(Bs#bs.vp, ?TOP_LEVEL),
 	    display_stat(Bs,Param),
@@ -472,6 +478,46 @@ import_facts(Bs, Param) ->
 		    case varp:import_facts(Bs#bs.vp, Facts) of
 			true -> ok;
 			false -> false
+		    end
+	    end
+    end.
+
+%% varp_parallel in cube mode asks a clone with a cube to give half of
+%% it to an idle clone (split in Param says whether it has asked):
+%% with the cube C as assumptions and d the first decision above
+%% them, this search goes on under C and d, and C and not d goes
+%% back (split_off).  The halves are disjoint and cover C, so the
+%% models still add up, and nothing learned depends on either.  Not
+%% when a model has been found under C already (its block clause is
+%% only here, the other half would count it again), nor before the
+%% first decision: then the answer is none and the driver asks later
+%% or elsewhere.  Nothing is undone: d's level simply counts as an
+%% assumption level from now on (assume/2 decides d again after a
+%% jump below it, like the rest of the cube).  Returns the Param to
+%% go on with.
+split(Bs, Param, MR) ->
+    case maps:get(split, Param, undefined) of
+	undefined ->
+	    Param;
+	Split ->
+	    case Split() of
+		false ->
+		    Param;
+		true ->
+		    Vp = Bs#bs.vp,
+		    ALevel = get(bj_assume_level),
+		    Assume = maps:get(assume, Param, []),
+		    SplitOff = maps:get(split_off, Param),
+		    Decision = MR#m.n =:= 0 andalso varp_nif:level(Vp) > ALevel
+			andalso varp_nif:get_decision(Vp, ALevel + 1),
+		    case Decision of
+			D when is_integer(D) ->
+			    SplitOff(Assume ++ [-D]),
+			    put(bj_assume_level, ALevel + 1),
+			    Param#{assume => Assume ++ [D]};
+			_ ->
+			    SplitOff(none),
+			    Param
 		    end
 	    end
     end.

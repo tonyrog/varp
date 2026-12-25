@@ -625,11 +625,15 @@ import(Name, Line) ->
 
 %% expand system definitions and pick the default formula
 file(Defs0, Assigns, Formula) ->
-    %% circuits loaded from the library while scanning come first; a
-    %% circuit the file defines itself shadows the library's
+    %% what was imported while scanning comes first: circuits, and
+    %% the systems (expanded) and other definitions of the imported
+    %% files; a circuit the file defines itself shadows the library's
     Own = [N || {circuit,N,_,_} <- Defs0],
-    Lib = [D || D = {circuit,N,_,_} <- varp_lib:definitions(),
-		not lists:member(N, Own)],
+    Lib = [D || D <- varp_lib:definitions(),
+		case D of
+		    {circuit,N,_,_} -> not lists:member(N, Own);
+		    _ -> true
+		end],
     Defs = Lib ++ Defs0,
     try varp_system:expand_file({Defs, Assigns, Formula})
     catch

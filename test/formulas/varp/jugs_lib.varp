@@ -1,0 +1,25 @@
+// The DIE HARD jugs as a library: a system to import,
+//
+//     import "jugs_lib";   // beside the importing file, or in the
+//                          // current directory or --lib
+//     jugs(k)
+//
+// see formulas/varp/die_hard_system.varp and doc/MODEL_CHECKING.md
+system jugs {
+    state B(time):4, L(time):4;
+    input fill_small, fill_big, empty_small, empty_big,
+          small_to_big, big_to_small;
+
+    init  B == 0 and L == 0;
+
+    next  [EQ 1](fill_small, fill_big, empty_small, empty_big,
+                 small_to_big, big_to_small) and
+          (fill_small   -> ('L == 3 and 'B == B)) and
+          (fill_big     -> ('B == 5 and 'L == L)) and
+          (empty_small  -> ('L == 0 and 'B == B)) and
+          (empty_big    -> ('B == 0 and 'L == L)) and
+          (small_to_big -> ('B == min(B + L, 5) and 'L == L - ('B - B))) and
+          (big_to_small -> ('L == min(B + L, 3) and 'B == B - ('L - L)));
+
+    reach B == 4;
+}

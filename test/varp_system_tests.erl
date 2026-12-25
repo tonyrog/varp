@@ -133,6 +133,33 @@ die_hard_first_model_test() ->
     lists:foreach(fun(S) -> ?assert(string:find(Text, S) =/= nomatch) end,
 		  ["fill_big", "big_to_small", "empty_small"]).
 
+%% a system in an imported file comes along: its macros, declarations
+%% and properties, found beside the importing file, in the current
+%% directory, or by an absolute path; the importing file may state a
+%% property of its own over the imported macros
+import_system_test_() ->
+    Dir = varp_tc:formula_dir("varp"),
+    Lib = filename:join(Dir, "jugs_lib"),
+    Use = "import \"" ++ Lib ++ "\";\njugs(k)\n",
+    Own = "import \"" ++ Lib ++ "\";\n"
+	"(jugs_init(0) && [A t=1..k] jugs_next(t)) -> (L(k) != 3 || B(k) != 5)\n",
+    File = filename:join(Dir, "use_jugs.varp"),
+    [{"imported system, k=5", ?_assertEqual(0, varp_tc:count(Use, opts(<<"k">>, 5)))},
+     {"imported system, k=6", ?_assertEqual(1, varp_tc:count(Use, opts(<<"k">>, 6)))},
+     %% L=3 and B=5 take two fills: unreachable in one step, reached in two
+     {"own property over the imported macros, k=1",
+      ?_assert(varp_tc:is_tautology(Own, opts(<<"k">>, 1)))},
+     {"own property over the imported macros, k=2",
+      ?_assertNot(varp_tc:is_tautology(Own, opts(<<"k">>, 2)))},
+     {"library beside the importing file",
+      {timeout, 60, fun() ->
+	   {0, Out} = varp_tc:cli(["--timeout", "30", "sat", "bj", "k=6", File]),
+	   ?assertNotEqual(nomatch, string:find(Out, "% 1\n")),
+	   {0, Out2} = varp_tc:cli(["--timeout", "30", "bmc", "--property",
+				    "jugs_reach", "--k-max", "8", File]),
+	   ?assertNotEqual(nomatch, string:find(Out2, "counterexample at k=6"))
+       end}}].
+
 %% invariant B != 4 is violated first at k=6, eventually gives a lasso
 properties_test_() ->
     New = read("die_hard_system.varp"),

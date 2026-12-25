@@ -192,6 +192,27 @@ cubes_count_test() ->
 		      end),
     ?assertEqual(27, length(lists:usort(Models))).
 
+%% --split: two cubes for four clones, so two clones wait and get
+%% halves of the running cubes; the answer is the same and the split
+%% count is reported (it may be 0 on a machine where a cube is done
+%% in under a second)
+cubes_split_test_() ->
+    {timeout, 180, fun() ->
+	P = filename:join(varp_tc:formula_dir("varp"), "pigeon.varp"),
+	{0, Out} = varp_tc:cli(["--timeout", "150", "sat", "parallel", "--clones", "4",
+				"--cubes", "1", "--stat", "bj", "n=10", P]),
+	?assertNotEqual(nomatch, string:find(Out, "2 cubes over 1 variables")),
+	?assertNotEqual(nomatch, string:find(Out, "split off")),
+	?assertNotEqual(nomatch, string:find(Out, "% 0\n")),
+	%% --cubes auto: 8 cubes for 4 clones; --split false is the old queue
+	{0, Out2} = varp_tc:cli(["--timeout", "150", "sat", "parallel", "--clones", "4",
+				 "--cubes", "auto", "--split", "false", "--stat",
+				 "bj", "n=8", P]),
+	?assertNotEqual(nomatch, string:find(Out2, "8 cubes over 3 variables")),
+	?assertNotEqual(nomatch, string:find(Out2, "0 split off")),
+	?assertNotEqual(nomatch, string:find(Out2, "% 0\n"))
+    end}.
+
 %% the first model wins, whichever cube it is in
 cubes_sat_test() ->
     F = "(A || B) && (!A || C) && (!B || !C) && (C || D) && !D",

@@ -374,7 +374,10 @@ corpus_parse_test_() ->
        fun() ->
 	       Base = filename:basename(F),
 	       {ok,Bin} = file:read_file(F),
+	       %% an import in the file is looked for beside it
+	       varp_lib:set_file(F),
 	       R = varp_tc:parse_only(binary_to_list(Bin)),
+	       varp_lib:set_file(undefined),
 	       case lists:member(Base, xfail()) of
 		   true ->
 		       ?assertMatch({error,_}, R);

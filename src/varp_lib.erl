@@ -26,6 +26,7 @@
 
 -export([import/1, autoload/1, definitions/0]).
 -export([set_path/1, path/0, default_path/0, files/0]).
+-export([set_file/1]).
 -export([reset/0, pending_names/0]).
 -export([circuit/1]).
 
@@ -34,11 +35,12 @@
 -define(DEFS, varp_lib_defs).       %% [{circuit,...}] not yet taken
 -define(ALL, '$varp_lib_all').   %% every circuit imported in this parse, by name
 -define(DEPTH, varp_lib_depth).     %% nesting of imports in progress
+-define(FILE_DIR, varp_lib_file_dir). %% directory of the file being parsed
 
 -define(SYMBOL_TABLE, varp_symbol_table).
 %% the scanner and grammar state that an import must leave untouched
 -define(SCANNER_KEYS, [varp_scan_cont, varp_scan_loc, varp_scan_buf,
-		       circuit_defs, ?SYMBOL_TABLE]).
+		       circuit_defs, ?SYMBOL_TABLE, ?FILE_DIR]).
 
 %% ------------------------------------------------------------------
 %% the search path
@@ -64,6 +66,24 @@ default_path() ->
 set_path(Dirs) when is_list(Dirs) ->
     put(?PATH, [to_list(D) || D <- Dirs]),
     ok.
+
+%% the file about to be parsed (varp:parse/3): an import in it is
+%% looked for beside it first
+set_file("*internal*") -> erase(?FILE_DIR), ok;
+set_file(undefined) -> erase(?FILE_DIR), ok;
+set_file(File) -> put(?FILE_DIR, filename:dirname(to_list(File))), ok.
+
+%% where an import is looked for: beside the importing file, in the
+%% current directory, then the library path
+search_path() ->
+    Here = case get(?FILE_DIR) of
+	       undefined -> [];
+	       Dir -> [Dir]
+	   end,
+    dedup(Here ++ ["."] ++ path()).
+
+dedup([D|Ds]) -> [D | dedup([E || E <- Ds, E =/= D])];
+dedup([]) -> [].
 
 to_list(D) when is_binary(D) -> binary_to_list(D);
 to_list(D) -> D.
@@ -149,12 +169,14 @@ import(Name) when is_list(Name) ->
 	       ".varp" -> Name;
 	       _ -> Name ++ ".varp"
 	   end,
-    case find(Base, path()) of
+    case find(Base, search_path()) of
 	false -> {error, {no_such_library_file, Base}};
 	File -> import_file(File)
     end.
 
-%% the scanner: an unknown name that is a library file is a circuit
+%% the scanner: an unknown name that is a library file is a circuit.
+%% Only the library path: a file in the current directory that
+%% happens to carry the name of a symbol must not come in by itself
 autoload(Name) when is_binary(Name) ->
     case find(binary_to_list(Name) ++ ".varp", path()) of
 	false -> false;
@@ -185,7 +207,9 @@ find_(Base, [Dir|Dirs]) ->
     end.
 
 %% parse a library file once, in this process, and register its
-%% circuits; the importing file's scanner state is saved around it
+%% circuits; its other definitions (systems, with the macros and
+%% declarations they expand to, defines, asserts) join the importing
+%% file's as well; the importing file's scanner state is saved around it
 import_file(File) ->
     Loaded = case get(?LOADED) of
 		 undefined -> #{};
@@ -198,19 +222,25 @@ import_file(File) ->
 	    put(?LOADED, Loaded#{ File => true }),
 	    Saved = [{K, get(K)} || K <- ?SCANNER_KEYS],
 	    put(?DEPTH, depth() + 1),
+	    put(?FILE_DIR, filename:dirname(File)),
 	    Result = try parse_file(File)
 		     after
 			 put(?DEPTH, depth() - 1),
 			 lists:foreach(fun({K,V}) -> put(K, V) end, Saved)
 		     end,
 	    case Result of
-		{ok, Defs} ->
+		{ok, Defs0} ->
 		    %% known to the scanner from now on, and handed to
-		    %% the grammar with the file's own definitions
-		    lists:foreach(fun varp_formula:add_circuit_def/1, Defs),
-		    put(?DEFS, get_defs() ++ Defs),
+		    %% the grammar with the file's own definitions; a
+		    %% definition that came along twice (two files
+		    %% importing the same one) is kept once
+		    Old = get_defs(),
+		    Defs = [D || D <- Defs0, not lists:member(D, Old)],
+		    Circuits = [C || C = {circuit,_,_,_} <- Defs],
+		    lists:foreach(fun varp_formula:add_circuit_def/1, Circuits),
+		    put(?DEFS, Old ++ Defs),
 		    put(?ALL, maps:merge(all_defs(),
-					 maps:from_list([{N,D} || D={circuit,N,_,_} <- Defs]))),
+					 maps:from_list([{N,D} || D={circuit,N,_,_} <- Circuits]))),
 		    ok;
 		{error, Reason} ->
 		    io:format("~s: ~s\n", [File, format(Reason)]),
@@ -224,9 +254,11 @@ parse_file(File) ->
 	    varp_scan:init(varp:remove_comments(binary_to_list(Bin))),
 	    case varp_parse:parse_and_scan({varp_scan, one_token, []}) of
 		{ok, {Defs, _Assigns, _Formula}} ->
-		    %% Defs holds the file's circuits and, first, the
-		    %% ones it imported (varp_parse:file/3 adds them)
-		    {ok, [D || D = {circuit,_,_,_} <- Defs]};
+		    %% Defs holds the file's definitions, its systems
+		    %% already expanded, and, first, what it imported
+		    %% (varp_parse:file/3 adds them); the import
+		    %% statements themselves have done their work
+		    {ok, [D || D <- Defs, element(1, D) =/= import]};
 		{error, {Ln, Mod, Why}} when is_integer(Ln), is_atom(Mod) ->
 		    {error, {Ln, Mod:format_error(Why)}};
 		{error, Reason} ->

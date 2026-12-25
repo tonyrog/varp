@@ -1,0 +1,9 @@
+// A formula that imports a system: jugs_lib.varp is found beside
+// this file (then the current directory, then --lib).  The system's
+// macros, declarations and properties come along, so the default
+// formula is the system's reach property at bound k:
+//
+//     varp sat bj k=6 test/formulas/varp/use_jugs.varp
+//     varp bmc --property jugs_reach test/formulas/varp/use_jugs.varp
+import "jugs_lib";
+jugs(k)

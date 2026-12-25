@@ -2018,6 +2018,7 @@ parse(Filename, String, GOpts) ->
 	[] -> ok;
 	Dirs -> varp_lib:set_path(Dirs)
     end,
+    varp_lib:set_file(Filename),
     Scan:init(remove_comments(String)),
     case varp_parse:parse_and_scan({Scan, one_token, []}) of
 	{ok,{Sections,Assignments,Formula}} ->

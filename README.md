@@ -157,7 +157,8 @@ search. Follow one with `bt` or `bj`:
     --flat-max-length <N>      operands per gate under --flat, 0=all (0)
     --version, -V              print the version
     --help, -h[=<plugin>]      this, or a plugin's options
-    --lib <dir>                circuit library, <name>.varp loaded on use
+    --lib <dir>                circuit library, <name>.varp loaded on use;
+                               import "f" also looks beside the file and in .
     --hex                      print unsigned vector values in hex
     --check                    parse and build only; an undeclared symbol
                                is an error with its line (and a guess)
@@ -654,9 +655,12 @@ prints a counterexample as a trace, one row per step:
                                      at a restart of bj, between two probes
                                      of saturate) and to the original
                                      instance                        (true)
-                --cubes <K>          split the search instead of repeating
+                --cubes <K>|auto     split the search instead of repeating
                                      it: cubes over the first K variables
-                                     of the order, from a queue      (0)
+                                     of the order, from a queue (0; auto:
+                                     the fewest giving two per clone)
+                --split <bool>       queue empty: a clone gives half of
+                                     its cube to an idle one (bj)  (true)
                 --share-len <N>      learned clauses up to this length go
                                      to the other clones, imported at a
                                      restart (0: none)              (8)
@@ -667,6 +671,11 @@ prints a counterexample as a trace, one row per step:
     varp bmc --k-min 2 --k-max 2 parallel --clones 8 bj system.varp
     varp sat parallel --clones 8 saturate -k 2 bj formula.varp
     varp --method count sat order --first A,B,C parallel --clones 8 --cubes 3 bt --max 0 f.varp
+
+doc/PARALLEL.md describes the plugin in full: the driver and the
+clones, what is shared and when it is taken in, the cube mode, and a
+design for splitting the work of a running clone when the queue is
+empty.
 
 Without `--cubes` every clone searches the whole formula (a
 portfolio: the clones differ in seed, order and restart step, and the
@@ -681,7 +690,12 @@ the next cube, when every cube is empty the formula has no models,
 and a clone that refutes the formula at level 0 ends it all at once.
 The part of the chain before the search (`order`, `saturate`) runs
 once in every clone. `order --first` before `parallel` picks the cube
-variables.
+variables. When the queue runs dry a clone that has held its cube for
+a second or more gives half of it to an idle clone (`--split`): its
+cube C and its first decision d become C and d for itself and C and
+not d for the other, so the halves are disjoint and the counts still
+add up; `--cubes auto` starts with the fewest variables that give two
+cubes per clone and lets the splitting take it from there.
 
     The first clone with a decisive answer (models, no models, an abort)
     wins. A saturate in the chain is divided: clone i probes segment i

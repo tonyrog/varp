@@ -299,15 +299,22 @@ built in operators against the library and proves, with `prove`, that
 every circuit agrees with its operator for all inputs of widths 2 to
 4.
 
-Importing: `import op_add;` (a name, looked up as `op_add.varp` in
-the directories of `--lib`, default `lib/default` of the
-installation) or `import "dir/file.varp";` parses the file once and
-its circuits, with the ones it imports in turn, join the file's
-definitions.  An unknown circuit name is imported the same way
-without a statement, so `op_mul(X, Y)` just works; the statement is
-for files that want to say what they depend on.  A circuit the file
-defines itself shadows the library's.  Another encoding is another
-directory with the same names, `varp --lib lib/fast ...`.
+Importing: `import op_add;` (a name, looked up as `op_add.varp`) or
+`import "dir/file.varp";` parses the file once and everything it
+defines, with what it imports in turn, joins the file's definitions:
+its circuits, and also its systems (see doc/MODEL_CHECKING.md), with
+the macros, declarations and properties they expand to, so a
+transition system can live in a library file and be imported by the
+formulas that prove things about it.  An import is looked for beside
+the importing file first, then in the current directory, then in the
+directories of `--lib` (default `lib/default` of the installation).
+An unknown circuit name is imported the same way without a
+statement, so `op_mul(X, Y)` just works, but only from the `--lib`
+directories: a file in the current directory that happens to carry
+the name of a symbol must be asked for.  The statement is for files
+that want to say what they depend on.  A circuit the file defines
+itself shadows the library's.  Another encoding is another directory
+with the same names, `varp --lib lib/fast ...`.
 
 ## Locals and the model
 

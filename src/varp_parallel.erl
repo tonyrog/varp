@@ -47,6 +47,7 @@
 
 -export([options/0, run/2]).
 -export([drain_facts/0, drain_now/0, idle/1]).
+-export([split_requested/0, split_off/1]).
 
 -include("varp.hrl").
 
@@ -63,7 +64,18 @@
 
 %% the ring, in the clone's Param
 %% the cube queue of the driver
--record(cq, {queue, acc, max}).
+%% queue: cubes not handed out yet; busy: Pid => {I, T0} of the clones
+%% on a cube; waiting: idle clones (the queue is empty); asked: the
+%% clone a split was requested from; refused: the ones that answered
+%% none this round; timer: a retry is scheduled; split: --split;
+%% nsplit: how many halves came back
+-record(cq, {queue, acc, max, busy = #{}, waiting = [], asked = none,
+	     refused = [], timer = false, split = true, nsplit = 0}).
+%% a clone that has held its cube shorter than this (ms) is not asked
+%% to split: the cube may be about to finish, and a half taken from a
+%% search that has barely begun is as cold as the whole
+-define(SPLIT_MIN_AGE, 1000).
+-define(SPLIT_RETRY, 200).
 
 -record(ring, {tab, seq, len}).
 
@@ -106,11 +118,19 @@ options() ->
       },
      #{ long => "cubes",
 	key => cubes,
-	spec => unsigned,
+	spec => {union,[unsigned,{enum,[{"auto",auto}]}]},
 	default => 0,
 	description => "Split the search instead of repeating it: cubes over "
 		       "the first N variables of the order, handed to the "
-		       "clones from a queue (0: every clone searches everything)."
+		       "clones from a queue (0: every clone searches everything; "
+		       "auto: the fewest variables that give two cubes per clone)."
+      },
+     #{ long => "split",
+	key => split,
+	spec => {enum,[?BOOL]},
+	default => true,
+	description => "Cube mode: when the queue is empty, a clone with a cube "
+		       "gives half of it to an idle clone (backjump only)."
       },
      #{ long => "share-len",
 	key => share_len,
@@ -149,7 +169,7 @@ run_clones(Bs, Param, Chain, N) ->
     Share = maps:get(share, Param),
     %% the cubes are made on the original before anything else happens
     %% to it; no cube at all means propagation refutes every assignment
-    case cube_mode(Vp, Param, Chain) of
+    case cube_mode(Vp, Param, Chain, N) of
 	{cubes, [], _} ->
 	    stat(Param, "parallel: no cube survives propagation\n", []),
 	    varp:no_models(Bs);
@@ -163,7 +183,7 @@ run_clones(Bs, Param, Chain, N, Mode, Ref, Seed0, Share) ->
     case Mode of
 	{cubes, Cubes, _} ->
 	    stat(Param, "parallel: ~w cubes over ~w variables\n",
-		 [length(Cubes), maps:get(cubes, Param)]);
+		 [length(Cubes), cube_vars(Param, N)]);
 	portfolio ->
 	    ok
     end,
@@ -186,7 +206,7 @@ run_clones(Bs, Param, Chain, N, Mode, Ref, Seed0, Share) ->
 	       false ->
 		   undefined
 	   end,
-    Chain1 = clause_chain(import_chain(Chain, Dist), Ring),
+    Chain1 = split_chain(clause_chain(import_chain(Chain, Dist), Ring), Mode, Param),
     %% the instances are cloned here so that the driver can read their
     %% counters at the end, also from the clones that were killed; the
     %% counters start as the original's (varp_nif:clone copies them)
@@ -203,7 +223,8 @@ run_clones(Bs, Param, Chain, N, Mode, Ref, Seed0, Share) ->
 		 portfolio ->
 		     wait_result(Bs, Ref, Dist, Clones, []);
 		 {cubes, Cubes0, Max} ->
-		     Q = #cq{queue = Cubes0, max = Max, acc = acc0(Vp)},
+		     Q = #cq{queue = Cubes0, max = Max, acc = acc0(Vp),
+			     split = maps:get(split, Param)},
 		     wait_cubes(Bs, Ref, Dist, Clones, Q, [])
 	     end,
     T1 = erlang:monotonic_time(millisecond),
@@ -219,10 +240,10 @@ run_clones(Bs, Param, Chain, N, Mode, Ref, Seed0, Share) ->
 	    clone_summary(Param, Instances, Winner),
 	    output_models(Bs, BsW, Acc),
 	    {R, Acc, BsW};
-	{cubes, Acc} ->
+	{cubes, Acc, NSplit} ->
 	    %% every cube searched: the models of all of them, or none
-	    stat(Param, "parallel: all cubes searched (~.2fs), ~w facts and ~w clauses shared\n",
-		 [(T1-T0)/1000, Shared, SharedClauses]),
+	    stat(Param, "parallel: all cubes searched (~.2fs), ~w split off, ~w facts and ~w clauses shared\n",
+		 [(T1-T0)/1000, NSplit, Shared, SharedClauses]),
 	    clone_summary(Param, Instances, none),
 	    case Acc of
 		_ when Acc =:= []; Acc =:= 0 ->
@@ -261,6 +282,33 @@ import_chain(Chain, _Dist) ->
 				   idle => fun ?MODULE:idle/1}};
 	 _ -> {P, Prm}
      end || {P, Prm} <- Chain].
+
+%% in cube mode with --split the backjump plugins get the split hooks:
+%% split says whether the driver has asked this clone for half of its
+%% cube, split_off sends the half back (or none)
+split_chain(Chain, {cubes, _, _}, #{split := true}) ->
+    [case P of
+	 varp_backjump ->
+	     {P, Prm#{split => fun ?MODULE:split_requested/0,
+		      split_off => fun ?MODULE:split_off/1}};
+	 _ -> {P, Prm}
+     end || {P, Prm} <- Chain];
+split_chain(Chain, _Mode, _Param) ->
+    Chain.
+
+%% the hooks run in the clone process; driver and ref are in its
+%% dictionary (clone/10)
+split_requested() ->
+    Ref = get(split_ref),
+    receive
+	{split, Ref} -> true
+    after 0 ->
+	false
+    end.
+
+split_off(Cube) ->
+    get(split_driver) ! {split_off, get(split_ref), self(), Cube},
+    ok.
 
 %% the backjump plugins in the chain get the clause ring
 clause_chain(Chain, undefined) ->
@@ -390,20 +438,30 @@ wait_result(Bs, Ref, Dist, Clones, Done) ->
 %% models at all (and the instance is spent), so it ends everything.
 %% The part of the chain before the search (saturate, order) runs
 %% once in every clone.
-cube_mode(Vp, Param, Chain) ->
+cube_mode(Vp, Param, Chain, N) ->
     case maps:get(cubes, Param) of
 	0 ->
 	    portfolio;
-	K ->
+	_K ->
 	    case [Prm || {P, Prm} <- Chain, is_search(P)] of
 		[] ->
 		    io:format("parallel: --cubes needs backtrack or backjump "
 			      "in the chain, every clone searches everything\n"),
 		    portfolio;
 		[SearchParam|_] ->
-		    {cubes, cubes(Vp, K), maps:get(max, SearchParam, 1)}
+		    {cubes, cubes(Vp, cube_vars(Param, N)), maps:get(max, SearchParam, 1)}
 	    end
     end.
+
+%% --cubes auto: the fewest variables that give two cubes per clone
+cube_vars(Param, N) ->
+    case maps:get(cubes, Param) of
+	auto -> log2_ceil(2 * N);
+	K -> K
+    end.
+
+log2_ceil(N) when N =< 1 -> 0;
+log2_ceil(N) -> 1 + log2_ceil((N + 1) div 2).
 
 is_search(varp_backtrack) -> true;
 is_search(varp_backjump) -> true;
@@ -445,36 +503,72 @@ acc0(Vp) ->
 	_ -> []
     end.
 
-%% the driver in cube mode: hands out cubes, adds up what comes back
+%% the driver in cube mode: hands out cubes, adds up what comes back.
+%% With --split an idle clone waits while others are busy: the driver
+%% asks the clone longest on its cube for half of it (one request at
+%% a time), hands the half to the waiting clone, and tries the next
+%% clone, or again a little later, when the answer was none.  The run
+%% is over when the queue is empty and no clone is busy.
 wait_cubes(Bs, Ref, Dist, Clones, Q, Done) ->
     receive
 	{next_cube, Ref, Pid} ->
+	    Busy = maps:remove(Pid, Q#cq.busy),
 	    case Q#cq.queue of
 		[C|Cs] ->
 		    Pid ! {cube, Ref, C},
-		    wait_cubes(Bs, Ref, Dist, Clones, Q#cq{queue = Cs}, Done);
-		[] ->
+		    wait_cubes(Bs, Ref, Dist, Clones,
+			       Q#cq{queue = Cs, busy = Busy#{Pid => ms_now()}}, Done);
+		[] when map_size(Busy) =:= 0; not Q#cq.split ->
 		    Pid ! {cube, Ref, done},
-		    wait_cubes(Bs, Ref, Dist, Clones, Q, Done)
+		    [W ! {cube, Ref, done} || W <- Q#cq.waiting],
+		    wait_cubes(Bs, Ref, Dist, Clones, Q#cq{busy = Busy, waiting = []}, Done);
+		[] ->
+		    Q1 = Q#cq{busy = Busy, waiting = Q#cq.waiting ++ [Pid]},
+		    wait_cubes(Bs, Ref, Dist, Clones, request_split(Q1, Ref), Done)
 	    end;
-	{cube_result, Ref, I, _Pid, Result} ->
+	{split_off, Ref, Pid, none} ->
+	    Q1 = Q#cq{asked = none, refused = [Pid|Q#cq.refused]},
+	    wait_cubes(Bs, Ref, Dist, Clones, request_split(Q1, Ref), Done);
+	{split_off, Ref, Pid, Cube} ->
+	    Q1 = Q#cq{asked = none, refused = [], nsplit = Q#cq.nsplit + 1},
+	    Q2 = case Q1#cq.waiting of
+		     [W|Ws] ->
+			 W ! {cube, Ref, Cube},
+			 Q1#cq{waiting = Ws, busy = (Q1#cq.busy)#{W => ms_now()}};
+		     [] ->
+			 %% nobody waits any more (a late answer): queue it
+			 Q1#cq{queue = Q1#cq.queue ++ [Cube]}
+		 end,
+	    _ = Pid,
+	    wait_cubes(Bs, Ref, Dist, Clones, request_split(Q2, Ref), Done);
+	{retry_split, Ref} ->
+	    Q1 = Q#cq{timer = false, refused = []},
+	    wait_cubes(Bs, Ref, Dist, Clones, request_split(Q1, Ref), Done);
+	{cube_result, Ref, I, Pid, Result} ->
+	    %% the clone asks for the next cube right after this; a
+	    %% split asked of it is void
+	    Q0 = case Q#cq.asked of
+		     Pid -> request_split(Q#cq{asked = none, refused = [Pid|Q#cq.refused],
+					       busy = maps:remove(Pid, Q#cq.busy)}, Ref);
+		     _ -> Q
+		 end,
 	    case Result of
 		{?INCONSISTENT, _, BsW} ->
 		    kill_clones([P || {_, P} <- Clones]),
-		    {I, {?INCONSISTENT, Q#cq.acc, BsW}};
+		    {I, {?INCONSISTENT, Q0#cq.acc, BsW}};
 		{R, Acc1, BsW} when R =:= ?DONE; R =:= ?CONTINUE ->
-		    Acc = varp:combine_result(Q#cq.acc, Acc1),
-		    case enough(Acc, Q#cq.max) of
+		    Acc = varp:combine_result(Q0#cq.acc, Acc1),
+		    case enough(Acc, Q0#cq.max) of
 			true ->
 			    %% the winner keeps asking for cubes, so it goes too
 			    kill_clones([P || {_, P} <- Clones]),
 			    {I, {?DONE, Acc, BsW}};
 			false ->
-			    wait_cubes(Bs, Ref, Dist, Clones, Q#cq{acc = Acc}, Done)
+			    wait_cubes(Bs, Ref, Dist, Clones, Q0#cq{acc = Acc}, Done)
 		    end;
 		{What, Acc1, BsW} ->
 		    kill_clones([P || {_, P} <- Clones]),
-		    {I, {What, varp:combine_result(Q#cq.acc, Acc1), BsW}};
+		    {I, {What, varp:combine_result(Q0#cq.acc, Acc1), BsW}};
 		Other ->
 		    kill_clones([P || {_, P} <- Clones]),
 		    {I, Other}
@@ -492,13 +586,42 @@ wait_cubes(Bs, Ref, Dist, Clones, Q, Done) ->
 		    Dist =/= undefined andalso (Dist ! {done, Pid}),
 		    Done1 = [{I, Result}|Done],
 		    case length(Done1) =:= length(Clones) of
-			true -> {cubes, Q#cq.acc};
+			true -> {cubes, Q#cq.acc, Q#cq.nsplit};
 			false -> wait_cubes(Bs, Ref, Dist, Clones, Q, Done1)
 		    end
 	    end;
 	{fact, Ref, Fact} ->
 	    import_original(Bs, [Fact]),
 	    wait_cubes(Bs, Ref, Dist, Clones, Q, Done)
+    end.
+
+ms_now() -> erlang:monotonic_time(millisecond).
+
+%% somebody waits and nobody has been asked: ask the clone longest on
+%% its cube that has not refused this round and has held it a while;
+%% none left: try again later (once), or let the waiting go when no
+%% clone is busy at all
+request_split(Q = #cq{waiting = []}, _Ref) ->
+    Q;
+request_split(Q = #cq{asked = Asked}, _Ref) when Asked =/= none ->
+    Q;
+request_split(Q = #cq{busy = Busy, refused = Refused, waiting = Waiting}, Ref) ->
+    T = ms_now(),
+    Candidates = lists:sort([{T0, Pid} || {Pid, T0} <- maps:to_list(Busy),
+					   not lists:member(Pid, Refused),
+					   T - T0 >= ?SPLIT_MIN_AGE]),
+    case Candidates of
+	[{_, Pid}|_] ->
+	    Pid ! {split, Ref},
+	    Q#cq{asked = Pid};
+	[] when map_size(Busy) =:= 0 ->
+	    [W ! {cube, Ref, done} || W <- Waiting],
+	    Q#cq{waiting = []};
+	[] when Q#cq.timer ->
+	    Q;
+	[] ->
+	    erlang:send_after(?SPLIT_RETRY, self(), {retry_split, Ref}),
+	    Q#cq{timer = true}
     end.
 
 enough(_Acc, 0) -> false;
@@ -574,7 +697,9 @@ flush_results(Ref) ->
     receive
 	{result, Ref, _I, _Pid, _Result} -> flush_results(Ref);
 	{cube_result, Ref, _I, _Pid, _Result} -> flush_results(Ref);
-	{next_cube, Ref, _Pid} -> flush_results(Ref)
+	{next_cube, Ref, _Pid} -> flush_results(Ref);
+	{split_off, Ref, _Pid, _Cube} -> flush_results(Ref);
+	{retry_split, Ref} -> flush_results(Ref)
     after 0 ->
 	ok
     end.
@@ -615,6 +740,7 @@ output_models(_Bs, _BsW, _Count) ->
 clone(I, N, Bs, Param, Chain0, Seed, Dist, Driver, Ref, Mode) ->
     process_flag(trap_exit, false),
     put(distributor, Dist),
+    put(split_driver, Driver), put(split_ref, Ref),  %% the split hooks
     put(stat_clone, I),     %% --statistics lines say which clone
     Chain = offset_chain(segment_chain(Chain0, I, N, Dist), I),
     W = Bs#bs.vp,
@@ -653,6 +779,8 @@ search({cubes, _, _}, Chain, Bs, Driver, Ref, I) ->
 %% one cube at a time from the driver, the search under it as
 %% assumptions; the instance is back at level 0 before the next
 cube_loop(Search, Bs, Driver, Ref, I) ->
+    %% a split request that came as the cube ended is void
+    receive {split, Ref} -> ok after 0 -> ok end,
     Driver ! {next_cube, Ref, self()},
     receive
 	{cube, Ref, done} ->

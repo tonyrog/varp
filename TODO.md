@@ -1,3 +1,11 @@
+ import "6502_chip.varp"; fungerar. ADC-beviset går igenom med kretsarna i en
+  egen fil och varp --lib <katalog>. Två saker saknas, om du vill fixa något:
+  - Bara circuit följer med. system, define och declare i den importerade filen
+    kastas.
+  - Sökvägen är bara --lib, inte katalogen där filen som importerar ligger.
+
+
+
 - Add dictionaries/maps into varp langauge
 
   { 1: 100, 2: 200, ... }
