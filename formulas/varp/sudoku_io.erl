@@ -17,7 +17,7 @@ output(Fd, _Partial, Model) ->
     output_line(Fd, Model).
 
 output_line(Fd, Model) ->
-    L = [s(I,J,Model) || J <- lists:seq(1,9), I <- lists:seq(1,9)],
+    L = [s(I,J,Model) || I <- lists:seq(1,9), J <- lists:seq(1,9)],
     io:format("~s\n", [L]).
     
 
@@ -80,6 +80,7 @@ file(File,Meta) ->
 			error -> 1;
 			{ok,Rn} when is_integer(Rn), Rn>0 -> Rn
 		    end,
+	    io:format("~w:\n", [RecNo]),
 	    try input_loop(Fd, RecNo, []) of
 		Result -> Result
 	    after
