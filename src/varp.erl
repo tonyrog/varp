@@ -102,6 +102,7 @@
 -export([order_all/1, phase_all/1]).
 -export([find_decl/2, find_decl/3]).
 -export([add_decls/3]).
+-export([one_model/1]).
 
 -define(BINDING_AS_TUPLE, true).
 
