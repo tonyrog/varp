@@ -355,6 +355,24 @@ order_bound_first_test_() ->
      end}.
 
 %% --statistics logs the search: a header, lines with rates, a total
+%% --pa <dir> puts a directory on the code path, for the module an
+%% output declaration names: it gets every model (output/3) instead
+%% of the model line
+pa_output_test() ->
+    Dir = varp_tc:tmpdir(),
+    Src = filename:join(Dir, "varp_out_mod.erl"),
+    ok = file:write_file(Src,
+			 "-module(varp_out_mod).\n-export([output/3]).\n"
+			 "output(Fd, Partial, Model) ->\n"
+			 "    io:format(Fd, \"OUT ~w ~w~n\", [Partial, length([x || {_, true} <- Model])]).\n"),
+    {ok, varp_out_mod} = compile:file(Src, [{outdir, Dir}]),
+    F = varp_tc:tmpfile("pa_output.varp"),
+    ok = file:write_file(F, "output varp_out_mod;\ndeclare A, B, C;\nA && B && !C\n"),
+    {0, Out} = varp_tc:cli(["--pa", Dir, "sat", "bj", F]),
+    ?assertNotEqual(nomatch, string:find(Out, "OUT false 2\n")),
+    ?assertNotEqual(nomatch, string:find(Out, "% 1\n")),
+    ?assertEqual(nomatch, string:find(Out, "1: A")).
+
 statistics_test_() ->
     {timeout, 120, fun() ->
 	File = filename:join([varp_tc:top(), "formulas", "varp", "factor.varp"]),

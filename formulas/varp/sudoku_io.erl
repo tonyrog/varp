@@ -14,7 +14,14 @@ input(Line, _Acc) ->
     {true,{'ALL',[{p,<<"S">>,[I,J,K]} || {{p,<<"S">>,[I,J]},K} <- NsSs, K =/= 0]}}.
 
 output(Fd, _Partial, Model) ->
-    %% io:format(Fd, "~p\n", [Model]).
+    output_line(Fd, Model).
+
+output_line(Fd, Model) ->
+    L = [s(I,J,Model) || J <- lists:seq(1,9), I <- lists:seq(1,9)],
+    io:format("~s\n", [L]).
+    
+
+output_board(Fd, Model) ->
     io:format(Fd,"+-+-+--+--+-+--+--+-+--+\n", []),
     lists:foreach(
       fun(I) ->
@@ -69,7 +76,7 @@ file(File) ->
 file(File,Meta) ->
     case file:open(File, [read,binary]) of
 	{ok,Fd} ->
-	    RecNo = case maps:find("recno", Meta) of
+	    RecNo = case maps:find(<<"recno">>, Meta) of
 			error -> 1;
 			{ok,Rn} when is_integer(Rn), Rn>0 -> Rn
 		    end,

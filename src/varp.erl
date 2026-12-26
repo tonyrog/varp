@@ -174,6 +174,13 @@ global_options() ->
 	description => "Circuit library directory, searched for <name>.varp "
 	    "when an unknown circuit is called (default lib/default)."
        },
+     #{ long => "pa",
+	key => pa,
+	spec => {multiple,string},
+	default => [],
+	description => "Add a directory to the code path, for the module of "
+	    "an output declaration."
+       },
      #{ long => "hex",
 	key => hex,
 	spec => {enum,[?BOOL]},
@@ -286,7 +293,8 @@ global_options() ->
 		  {"literal",literal},
 		  {"erlang",erlang},
 		  {"model",model},
-		  {"dimacs",dimacs}
+		  {"dimacs",dimacs},
+		  {"noresult", noresult}
 		 ]},
 	default => model,
 	description => "Print models when found."
@@ -702,6 +710,7 @@ run_args_(Args, Local) ->
 	    list_plugins(),
 	    throw({exit, 0})
     end,
+    [code:add_patha(filename:absname(Dir)) || Dir <- maps:get(pa, GOpts1, [])],
     maps:get(gui, GOpts1, false) andalso gui(Bound),
     case maps:get(server, GOpts1, false) of
 	false -> ok;
@@ -1404,7 +1413,8 @@ do_run_(Do, Assignments, Formula, GOpts) ->
 	user -> ok;
 	Fd -> file:close(Fd)
     end,
-    case varp_nif:getopt(Bs2#bs.vp, print) of
+    Print = varp_nif:getopt(Bs2#bs.vp, print),
+    case Print of
 	false -> 
 	    ok;
 	_ ->
@@ -1421,7 +1431,11 @@ do_run_(Do, Assignments, Formula, GOpts) ->
 		    ?CONTINUE when N>0 -> N;
 		    _ -> R
 		end,
-	    display_result(M, Method, Bs3)
+	    if Print =:= noresult ->
+		    ok;
+	       true ->
+		    display_result(M, Method, Bs3)
+	    end
     end,
     display_objective(R, Bs3),
     {R,Acc,Bs3}.
@@ -1691,6 +1705,7 @@ output_model(Bs,Partial,I,Model) ->
 	    Model;
 	_ ->
 	    put(meta, Bs#bs.meta), %% access to environment
+	    put(defs, Bs#bs.defs), %% the defines, names for an output module
 	    put(print_hex, maps:get(hex, Bs#bs.option, false)),
 	    case varp_output(Bs#bs.output, user, Partial, Model) of
 		{error, no_output} ->

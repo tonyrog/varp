@@ -1,9 +1,9 @@
-# pento: the formula generator (pento.erl) and the epx board (pento_epx.erl)
+# pento: the epx board (pento_epx.erl), which also generates the formulas
 # varp is built in .., epx is expected next to varp (override EPX=...)
 EPX ?= $(HOME)/erlang/epx
 ERLC_FLAGS = +debug_info
 
-all: pento.beam pento_epx.beam
+all: pento_epx.beam
 
 %.beam: %.erl
 	erlc $(ERLC_FLAGS) -o . $<

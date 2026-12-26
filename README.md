@@ -82,6 +82,14 @@ Varp prints one line per model and a summary line:
 | `% TRUE`  | with `p`/`prove`: the formula is a tautology     |
 | `% FALSE` | with `p`/`prove`: a counter model exists         |
 
+A formula that says `output m;` hands every model to `m:output(Fd,
+Partial, Model)` instead of printing the model line: Model is the
+list of `{{p,Name,Args}, Value}` bindings, Partial is true for the
+partial model of `saturate` under `--partial`, and the formula's
+defines are in the process dictionary under `defs`.  `--pa <dir>`
+puts the module's directory on the code path.  pento/pento_epx.erl
+draws a pentomino model as the board this way.
+
 The exit status is 0, or 1 on an error. With `--starexec=true` an
 unsatisfiable instance prints `s UNSATISFIABLE` and exits 20.
 
@@ -160,6 +168,7 @@ search. Follow one with `bt` or `bj`:
     --help, -h[=<plugin>]      this, or a plugin's options
     --lib <dir>                circuit library, <name>.varp loaded on use;
                                import "f" also looks beside the file and in .
+    --pa <dir>                 code path for the module of "output m;"
     --hex                      print unsigned vector values in hex
     --check                    parse and build only; an undeclared symbol
                                is an error with its line (and a guess)

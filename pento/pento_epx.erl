@@ -39,7 +39,9 @@
 %% pieces of the machinery, also for testing without a window
 -export([load_config/1, parse_solve/1, run_varp/2, formula/2,
 	 assumptions/1, placements/2, rotate/1, mirror/1, fits/4,
-	 orientations/2, select_puzzle/2, layout/1]).
+	 orientations/2, named_orientations/2, select_puzzle/2, layout/1]).
+%% the formula says "output pento_epx;": varp hands every model here
+-export([output/3, puzzle_text/2, write_puzzle/2, named_assumptions/1]).
 
 -define(BG,          {44,44,52}).
 -define(SQUARE_S,    {118,118,130}).   %% dark square
@@ -247,17 +249,25 @@ parity_tag(_, _) -> v.
 %% with the colours swapped are different orientations, elsewhere
 %% only the geometry counts.
 orientations(Cells, Colored) ->
+    [{O,Cs} || {O,_Name,Cs} <- named_orientations(Cells, Colored)].
+
+%% the same with the name of the transform that gave the orientation:
+%% R0 R90 R180 R270 the rotations, M0 M90 M180 M270 the mirror image
+%% and its rotations; the first of the eight to show a shape names it
+-define(TRANSFORMS, ["R0","R90","R180","R270","M0","M90","M180","M270"]).
+
+named_orientations(Cells, Colored) ->
     R = fun rotate/1, M = fun mirror/1,
     Ts = [Cells, R(Cells), R(R(Cells)), R(R(R(Cells))),
 	  M(Cells), R(M(Cells)), R(R(M(Cells))), R(R(R(M(Cells))))],
     {Os,_} = lists:foldl(
-	       fun(Cs, {Acc,Seen}) ->
+	       fun({Name,Cs}, {Acc,Seen}) ->
 		       Key = orient_key(Cs, Colored),
 		       case maps:is_key(Key, Seen) of
 			   true -> {Acc,Seen};
-			   false -> {[{length(Acc)+1,Cs}|Acc], Seen#{ Key => true }}
+			   false -> {[{length(Acc)+1,Name,Cs}|Acc], Seen#{ Key => true }}
 		       end
-	       end, {[],#{}}, Ts),
+	       end, {[],#{}}, lists:zip(?TRANSFORMS, Ts)),
     lists:reverse(Os).
 
 orient_key(Cells, true) -> Cells;
@@ -307,9 +317,13 @@ placements_of(K, Pz) ->
 		  end, Cells)].
 
 %% The formula as text.  Colours never appear: a placement that puts a
-%% dark cell on a light square is simply not generated.
-formula(Pz, _St) ->
+%% dark cell on a light square is simply not generated.  It opens with
+%% the pieces and their orientations as defines, so that a placement
+%% can be written P(U,U_R90,6,7) on the command line, and an output
+%% declaration that has varp draw every model as the board (output/3).
+formula(Pz, St) ->
     Ks = Pz#puzzle.pieces,
+    Header = formula_header(Pz, St),
     Pls = lists:append([placements_of(K, Pz) || K <- Ks]),
     P = fun({K,O,I,J,_}) -> io_lib:format("P(~w,~w,~w,~w)", [K,O,I,J]) end,
     L = fun(K, {I,J}) -> io_lib:format("L(~w,~w,~w)", [K,I,J]) end,
@@ -346,7 +360,163 @@ formula(Pz, _St) ->
 		 [One] -> [One, " &&\n"];
 		 Ls -> ["[ONE](", lists:join(",", Ls), ") &&\n"]
 	     end || Cell <- Cells],
-    lists:flatten([Covers, Once, Reasons, Exact, "true\n"]).
+    lists:flatten([Header, Covers, Once, Reasons, Exact, "true\n"]).
+
+formula_header(Pz, St) ->
+    Names = [{K, piece_name(K, St)} || K <- Pz#puzzle.pieces],
+    Symbols = [{K, N} || {K, N} <- Names, is_symbol(N)],
+    ["// ", Pz#puzzle.name, ": P(Piece,Orientation,Row,Col) puts a piece with\n",
+     "// its top left cell at (Row,Col), L(Piece,Row,Col) says it covers the cell.\n",
+     "// The pieces and their orientations by name, so that a placement can be\n",
+     "// written P(U,U_R90,6,7); the output declaration draws a model as the board.\n",
+     "output pento_epx;\n",
+     [io_lib:format("define ~s ~w;\n", [N, K]) || {K, N} <- Symbols],
+     [io_lib:format("define ~s_~s ~w;\n", [N, OName, O])
+      || {K, N} <- Symbols,
+	 {O, OName, _} <- named_orientations(original_cells(K, Pz), Pz#puzzle.colored)],
+     "\n"].
+
+%% orientation 1 is the piece as configured
+original_cells(K, Pz) ->
+    {1, Cells} = lists:keyfind(1, 1, maps:get(K, Pz#puzzle.orient)),
+    Cells.
+
+piece_name(K, St) ->
+    case maps:get(K, St#st.pieces, undefined) of
+	#piece{name = Name} -> Name;
+	undefined -> integer_to_list(K)
+    end.
+
+%% a varp symbol: a letter or _ and then letters, digits and _
+is_symbol([C|Cs]) when C >= $A, C =< $Z; C >= $a, C =< $z; C =:= $_ ->
+    lists:all(fun(D) -> (D >= $A andalso D =< $Z) orelse (D >= $a andalso D =< $z)
+			    orelse (D >= $0 andalso D =< $9) orelse D =:= $_ end, Cs);
+is_symbol(_) ->
+    false.
+
+%% the formula of the puzzle called Name in the configuration, and
+%% the file the w key writes, from the shell:
+%%   pento_epx:write_puzzle("pento.config", "6 x 10")
+puzzle_text(ConfigFile, Name) ->
+    St = load_config(ConfigFile),
+    case [Pz || Pz <- St#st.puzzles, Pz#puzzle.name =:= Name] of
+	[Pz] -> {ok, formula(Pz, St)};
+	[] -> {error, {no_puzzle, Name}}
+    end.
+
+write_puzzle(ConfigFile, Name) ->
+    case puzzle_text(ConfigFile, Name) of
+	{ok, Text} ->
+	    File = filename:join(filename:dirname(filename:absname(ConfigFile)),
+				 puzzle_file_name(Name)),
+	    case file:write_file(File, Text) of
+		ok -> {ok, File};
+		Error -> Error
+	    end;
+	Error -> Error
+    end.
+
+puzzle_file_name(Name) ->
+    "puzzle_" ++ [case Ch of $\s -> $_; _ -> Ch end || Ch <- Name] ++ ".varp".
+
+%%%===================================================================
+%%% The output declaration: a model as the board
+%%%===================================================================
+
+%% varp calls this for every model when the formula says "output
+%% pento_epx;" (varp --pa <dir of this beam>): the board with a
+%% letter per covered cell, the placed pieces as P(Name,Name_Orient,
+%% Row,Col) ready for -f, and the pieces not placed.  Partial is true
+%% for the partial model of saturate (--partial): what is bound so far,
+%% a cell nothing covers yet is a dot.  The names come from the
+%% formula's defines (varp leaves them in the process dictionary as
+%% defs); a formula without them gets the configured names by id and
+%% numbered orientations.
+output(Fd, Partial, Model) ->
+    Consts = consts(get(defs)),
+    Ls = [{K, I, J} || {{p, <<"L">>, [K, I, J]}, true} <- Model],
+    Ps = lists:sort([{K, O, I, J} || {{p, <<"P">>, [K, O, I, J]}, true} <- Model]),
+    Cells = lists:usort([{I, J} || {{p, <<"L">>, [_, I, J]}, _} <- Model] ++
+			    [{I, J} || {{p, <<"P">>, [_, _, I, J]}, _} <- Model]),
+    Ks = lists:usort([K || {{p, <<"L">>, [K, _, _]}, _} <- Model] ++
+			 [K || {{p, <<"P">>, [K, _, _, _]}, _} <- Model]),
+    Names = piece_names(Ks, Consts),
+    Letter = fun(K) -> hd(maps:get(K, Names)) end,
+    Rows = lists:max([0 | [I || {I, _} <- Cells]]),
+    Cols = lists:max([0 | [J || {_, J} <- Cells]]),
+    Covered = maps:from_list([{{I, J}, K} || {K, I, J} <- Ls]),
+    Region = maps:from_list([{C, true} || C <- Cells]),
+    Board = [[case maps:find({I, J}, Covered) of
+		  {ok, K} -> Letter(K);
+		  error -> case maps:is_key({I, J}, Region) of
+			       true -> $.;
+			       false -> $\s
+			   end
+	      end || J <- lists:seq(1, Cols)] || I <- lists:seq(1, Rows)],
+    io:format(Fd, "~s", [[["    ", Row, "\n"] || Row <- Board]]),
+    Placed = [io_lib:format("P(~s,~s,~w,~w)", [maps:get(K, Names), orient_name(K, O, Names, Consts), I, J])
+	      || {K, O, I, J} <- Ps],
+    case Placed of
+	[] -> ok;
+	_ -> io:format(Fd, "placed: ~s\n", [lists:join(" && ", Placed)])
+    end,
+    Open = [maps:get(K, Names) || K <- Ks, not lists:keymember(K, 1, Ps)],
+    case {Partial, Open} of
+	{_, []} -> ok;
+	{true, _} -> io:format(Fd, "open: ~s\n", [lists:join(" ", Open)]);
+	{false, _} -> io:format(Fd, "not placed: ~s\n", [lists:join(" ", Open)])
+    end.
+
+%% the arity 0 defines with an integer value, by name
+consts(Defs) when is_map(Defs) ->
+    lists:foldl(fun({Key, Val}, Acc) ->
+			case const_def(Key, Val) of
+			    {Name, V} -> [{Name, V}|Acc];
+			    false -> Acc
+			end
+		end, [], maps:to_list(Defs));
+consts(_) ->
+    [].
+
+const_def({Name, 0}, [{[], V}]) -> const_val(Name, V);
+const_def({p, Name, []}, {[], V}) -> const_val(Name, V);
+const_def({Name, 0}, {[], V}) -> const_val(Name, V);
+const_def(_, _) -> false.
+
+const_val(Name, {uint, _, V}) when is_integer(V) -> {name_string(Name), V};
+const_val(Name, {int, _, V}) when is_integer(V) -> {name_string(Name), V};
+const_val(Name, V) when is_integer(V) -> {name_string(Name), V};
+const_val(_, _) -> false.
+
+name_string(Name) when is_binary(Name) -> binary_to_list(Name);
+name_string(Name) when is_atom(Name) -> atom_to_list(Name);
+name_string(Name) when is_list(Name) -> Name.
+
+%% id => name: a define without _ whose value is the id, else the
+%% configured name, else the number
+piece_names(Ks, Consts) ->
+    Config = config_names(),
+    maps:from_list(
+      [{K, case [N || {N, V} <- Consts, V =:= K, not lists:member($_, N)] of
+	       [N|_] -> N;
+	       [] -> maps:get(K, Config, integer_to_list(K))
+	   end} || K <- Ks]).
+
+config_names() ->
+    try
+	St = load_config(default_config()),
+	maps:from_list([{Id, Name} || #piece{id = Id, name = Name} <- maps:values(St#st.pieces)])
+    catch _:_ ->
+	    #{}
+    end.
+
+%% the define Name_X with the orientation's number, else the number
+orient_name(K, O, Names, Consts) ->
+    Prefix = maps:get(K, Names) ++ "_",
+    case [N || {N, V} <- Consts, V =:= O, lists:prefix(Prefix, N)] of
+	[N|_] -> N;
+	[] -> integer_to_list(O)
+    end.
 
 any_of([One]) -> One;
 any_of(Ps) -> ["[ANY](", lists:join(",", Ps), ")"].
@@ -365,16 +535,43 @@ puzzle_formula(St) ->
 	    {F, St}
     end.
 
-%% key w: the formula of the current puzzle on disk, for the varp CLI
+%% key w: the formula of the current puzzle on disk, for the varp CLI,
+%% with the pieces placed by hand as a last conjunct, by name
 write_formula(St) ->
     {F, St1} = puzzle_formula(St),
     Pz = current(St1),
-    Name = [case Ch of $\s -> $_; _ -> Ch end || Ch <- Pz#puzzle.name],
-    File = filename:join(St1#st.dir, "puzzle_" ++ Name ++ ".varp"),
-    case file:write_file(File, F) of
+    File = filename:join(St1#st.dir, puzzle_file_name(Pz#puzzle.name)),
+    Placed = case named_assumptions(St1) of
+		 [] -> "";
+		 As -> ["// the pieces placed by hand\n&& ",
+			lists:join(" && ", As), "\n"]
+	     end,
+    case file:write_file(File, [F, Placed]) of
 	ok -> log(["wrote ", File], St1);
 	{error,E} -> log(io_lib:format("cannot write ~s: ~p", [File, E]), St1)
     end.
+
+%% the user's placements as P(U,U_R90,6,7), the names the formula
+%% defines (or the numbers when a name is no symbol)
+named_assumptions(St) ->
+    Pz = current(St),
+    lists:sort(
+      lists:append(
+	[case orientation_of(P, St) of
+	     {ok,O} ->
+		 Name = piece_name(Id, St),
+		 case is_symbol(Name) of
+		     true ->
+			 {O, OName, _} = lists:keyfind(O, 1, named_orientations(original_cells(Id, Pz),
+									      Pz#puzzle.colored)),
+			 [io_lib:format("P(~s,~s_~s,~w,~w)", [Name, Name, OName, R+1, C+1])];
+		     false ->
+			 [io_lib:format("P(~w,~w,~w,~w)", [Id, O, R+1, C+1])]
+		 end;
+	     error ->
+		 []
+	 end
+	 || #piece{id=Id,pos={board,R,C},by=user}=P <- maps:values(St#st.pieces)])).
 
 %%%===================================================================
 %%% The solver side
