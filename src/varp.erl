@@ -268,15 +268,32 @@ global_options() ->
 		  [{"none", none},
 		   {"user", user},
 		   {"text", text},
-		   {"binary", binary}]},
+		   {"binary", binary},
+		   {"memory", memory}]},
 	default => none,
-	description => "Proof output type."
+	description => "Proof output type; memory keeps the log in RAM "
+		       "and replays it after the run (varp_proof)."
       },
      #{ long => "proof-file",
 	key => proof_file,
 	spec => string,
 	default => "proof.out",
 	description => "Proof output file name."
+      },
+     #{ long => "lrat",
+	key => lrat,
+	spec => string,
+	default => "",
+	description => "Write <base>.cnf and <base>.lrat from the replayed "
+		       "proof log (implies --proof-output memory) and check "
+		       "them."
+      },
+     #{ long => "veripb",
+	key => veripb,
+	spec => string,
+	default => "",
+	description => "Write <base>.opb and <base>.pbp (VeriPB 2.0) from the "
+		       "replayed proof log (implies --proof-output memory)."
       },
      #{ long => "method",
 	key => method,
@@ -536,6 +553,16 @@ global_options() ->
 	 description => "Build [SUM] as one column adder tree, as wide as "
 			"the largest sum, instead of a chain of adders."
        },
+      #{ long => "eliminate",
+	 key => eliminate,
+	 spec =>  {enum,[?BOOL]},
+	 default => false,
+	 description => "Gaussian elimination over the linear equations of "
+			"the top-level conjunction before the build: the "
+			"system is replaced by its reduced row echelon form, "
+			"so every pivot variable follows from the free ones "
+			"by propagation (varp_eliminate)."
+       },
       #{ long => "flat-max-length",
 	 key => flat_max_length,
 	 spec =>  integer,
@@ -717,7 +744,14 @@ run_args_(Args, Local) ->
 	false -> ok;
 	true -> throw({exit, varp_remote:server(maps:get(port, GOpts1))})
     end,
-    GOpts = GOpts1#{ meta => maps:from_list(Bound) },
+    %% an LRAT file needs the log in memory
+    GOpts1a = case {maps:get(lrat, GOpts1, "") ++ maps:get(veripb, GOpts1, ""),
+		    maps:get(proof_output, GOpts1, none)} of
+		  {"", _} -> GOpts1;
+		  {_, none} -> GOpts1#{ proof_output => memory };
+		  _ -> GOpts1
+	      end,
+    GOpts = GOpts1a#{ meta => maps:from_list(Bound) },
     Do = case Do0 of
 	     [] -> load_do(Plugins);
 	     _ -> Do0
@@ -1127,7 +1161,7 @@ check_run(Assignments, Formula, GOpts, Retries) ->
     Bs0 = varp_formula:new(GOpts),
     try
 	Bs1 = varp_formula:build_assignment_defs(Assignments, Bs0),
-	{_, Bs2} = varp_formula:build(Formula, Bs1),
+	{_, Bs2} = varp_formula:build(varp_eliminate:run(Formula, Bs1), Bs1),
 	io:format("% OK ~w variables, ~w clauses\n",
 		  [get_number_of_variables(Bs2#bs.vp),
 		   varp_nif:getstat(Bs2#bs.vp, number_of_clauses)]),
@@ -1380,7 +1414,8 @@ do_run_(Do, Assignments, Formula, GOpts) ->
     {Main,Bs} =
 	try varp_formula:build_assignment_defs(Assignments, Bs0) of
 	    Bs0_0 ->
-		case varp_formula:build(Formula,Bs0_0) of
+		case varp_formula:build(varp_eliminate:run(Formula, Bs0_0),
+					Bs0_0) of
 		    {{bool,Var0},Bs0_1} -> 
 			{Var0,Bs0_1};
 		    {{uint,1,[Var0]},Bs0_1} ->
@@ -1406,12 +1441,25 @@ do_run_(Do, Assignments, Formula, GOpts) ->
     Bs1 = set_global_timeout(Bs, Timeout),
     Bs2 = Bs1#bs { main = Main },
     stat_start(Bs2),
+    case Bs2#bs.proof_fd of
+	{memory, _} -> varp_proof:clone(Bs2#bs.proof_fd, Bs2#bs.vp);
+	_ -> ok
+    end,
     {R,Acc,Bs3} = do(Do,[],Bs2),
     stat_summary(Bs3),
     Method = method(Do),
     case Bs2#bs.proof_fd of
 	undefined -> ok;
 	user -> ok;
+	P = {memory, _} ->
+	    %% the replay: every learnt clause checked against the
+	    %% formula as built, the refutation marked back to its core
+	    Summary = varp_proof:replay(P, Bs3),
+	    io:format("% ~s\n", [varp_proof:format_summary(Summary)]),
+	    proof_core(P, Summary, Bs3),
+	    proof_lrat(P, Summary, Bs3),
+	    proof_veripb(P, Summary, Bs3),
+	    varp_proof:close(P);
 	Fd -> file:close(Fd)
     end,
     Print = varp_nif:getopt(Bs2#bs.vp, print),
@@ -2494,6 +2542,71 @@ block_clause_(_Bs, 0, Clause) ->
 block_clause_(Bs, Level, Clause) ->
     Xi = varp_nif:get_decision(Bs#bs.vp, Level),
     block_clause_(Bs, Level-1, [-Xi|Clause]).
+
+%% the original clauses a refutation used, as text, under --log info
+proof_core(_P, #{ refuted := false }, _Bs) -> ok;
+proof_core(P, #{ core := Core }, Bs) ->
+    case ?LOG_LEVEL_INFO =< maps:get(log, Bs#bs.option, ?LOG_LEVEL_NONE) of
+	false -> ok;
+	true ->
+	    {Clauses, _} = varp_proof:cnf(P),
+	    Cnf = maps:from_list(Clauses),
+	    [case maps:find(Id, Cnf) of
+		 {ok, Ls} ->
+		     io:format("core: ~s\n",
+			       [lists:join(" ", [proof_literal(Bs, L) || L <- Ls])]);
+		 error -> ok
+	     end || Id <- Core],
+	    ok
+    end.
+
+%% --lrat <base>: the proof as <base>.cnf and <base>.lrat, checked
+proof_lrat(P, Summary = #{ refuted := true, replayed := true }, Bs) ->
+    case maps:get(lrat, Bs#bs.option, "") of
+	"" -> ok;
+	Base0 ->
+	    Dir = maps:get(outdir, Bs#bs.option, ""),
+	    Base = if Dir =:= "" -> Base0; true -> filename:join(Dir, Base0) end,
+	    case varp_proof:rules(P) of
+		[] ->
+		    {ok, N, Lines} = varp_lrat:write(P, Base, Summary),
+		    Check = varp_lrat:check(Base ++ ".cnf", Base ++ ".lrat"),
+		    io:format("% lrat: ~s.cnf ~w clauses, ~s.lrat ~w lines, check ~p\n",
+			      [Base, N, Base, Lines, Check]);
+		_ ->
+		    io:format("% lrat: the formula has rules, which LRAT cannot "
+			      "state; --veripb can\n")
+	    end
+    end;
+proof_lrat(_P, _Summary, Bs) ->
+    case maps:get(lrat, Bs#bs.option, "") of
+	"" -> ok;
+	_ -> io:format("% lrat: no refutation to write\n")
+    end.
+
+%% --veripb <base>: the proof as <base>.opb and <base>.pbp
+proof_veripb(P, #{ refuted := true, replayed := true }, Bs) ->
+    case maps:get(veripb, Bs#bs.option, "") of
+	"" -> ok;
+	Base0 ->
+	    Dir = maps:get(outdir, Bs#bs.option, ""),
+	    Base = if Dir =:= "" -> Base0; true -> filename:join(Dir, Base0) end,
+	    {ok, N, Steps} = varp_veripb:write(P, Base),
+	    io:format("% veripb: ~s.opb ~w constraints, ~s.pbp ~w steps\n",
+		      [Base, N, Base, Steps])
+    end;
+proof_veripb(_P, _Summary, Bs) ->
+    case maps:get(veripb, Bs#bs.option, "") of
+	"" -> ok;
+	_ -> io:format("% veripb: no refutation to write\n")
+    end.
+
+proof_literal(Bs, L) ->
+    case varp_nif:get_symbol(Bs#bs.vp, abs(L)) of
+	[{P,bool,1,0}] when L < 0 -> [$!|varp_format:format_internal_symbol(P)];
+	[{P,bool,1,0}] -> varp_format:format_internal_symbol(P);
+	_ -> integer_to_list(L)
+    end.
 
 %% Decision clause, use for proof output
 decision_clause(Bs) ->

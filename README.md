@@ -164,6 +164,7 @@ search. Follow one with `bt` or `bj`:
     --flat <bool>              a chain of || or && as one gate      (true)
     --flat-max-length <N>      operands per gate under --flat, 0=all (0)
     --sum-column <bool>        [SUM] as one column adder tree      (true)
+    --eliminate <bool>         Gauss over the top-level linear equations (false)
     --version, -V              print the version
     --help, -h[=<plugin>]      this, or a plugin's options
     --lib <dir>                circuit library, <name>.varp loaded on use;
@@ -305,6 +306,23 @@ adders it replaces grows a bit per operand, so twenty booleans cost
 934.  Fixed point and float operands still take the chain, and so
 does `--sum-column false`, for comparison.  The sum is exact: no
 carry, no overflow.
+
+`--eliminate true` runs Gaussian elimination over the linear equations
+of the top-level conjunction before anything is built
+(`varp_eliminate`). An equation is `A == B` with both sides linear in
+the declared integer vectors (`uint`, `int`, `bit`, `bool`) with
+integer constants and defines as coefficients, also under an `[A ...]`
+quantifier; inequalities, disjunctions and anything non-linear stay
+as they are. The equations are one system over the vectors, not over
+their bits, and the system is replaced by its reduced row echelon
+form: every pivot variable sits in one row with only free variables
+beside it, so once the free variables are known each pivot follows by
+one propagation step. A system of full rank is constants before the
+search starts, an inconsistent one makes the formula false, and
+redundant equations are dropped. The models do not change. A dense
+8 x 8 system over 8-bit variables, which `--ops pb` does not finish in
+a minute under the default `--eq rule`, is 0 conflicts with
+`--eliminate`. `--log info` prints the rank and the rows.
 
 Division by a constant is not a divider.  `X / 8` and `X % 8` are
 wiring; for another constant `K` the quotient and remainder are new
@@ -555,8 +573,10 @@ table and a model does not list them; `--locals true` keeps them all,
 
 Proof output:
 
-    --proof-output none|user|text|binary   (none)
+    --proof-output none|user|text|binary|memory   (none)
     --proof-file <name>                    (proof.out)
+    --lrat <base>                          ()
+    --veripb <base>                        ()
     --outdir <dir>                         ()
 
 `text` is readable (symbol names), `binary` is what the `validate`
@@ -564,6 +584,68 @@ plugin reads back:
 
     varp --proof-output binary --outdir /tmp sat bj file.varp
     varp validate -t binary -f /tmp/proof.out sat file.varp
+
+`memory` keeps the log in RAM and replays it when the run is over
+(`varp_proof`). The log is a DRUP trace: the learnt clauses in the
+order they were installed, the deletions, and the empty clause when
+the search refuted the formula. It says what was derived, not from
+what. The replay recovers the from: a clone of the built formula is
+taken before the search, and every learnt clause is checked against
+it by RUP, its negation bound and propagated to a conflict, as
+drat-trim does; the implication graph of that conflict names the
+clauses the step rests on, its antecedents. Then the clause is added
+as the search added it. With the chains in hand the refutation is
+marked backwards from the empty clause to the original clauses it
+used, the unsat core:
+
+    varp --proof-output memory --log info sat bj n=6 formulas/varp/pigeon.varp
+    % proof: 153 learnt clauses, 0 deleted, 153 checked; the refutation uses 148 learnt and 189 of 542 original clauses (0.05s)
+    % 0
+
+`--log info` also prints the core clauses with their symbols. A step
+the clone cannot derive is reported, not trusted; a run that found a
+model or timed out has no refutation and is counted but not replayed.
+The log is written when a clause is installed, in batches at the
+restart point, so a clause can be logged before one it was derived
+with: such a step is deferred and tried again after every later
+install. One search only: the clone is the formula as built, so bmc,
+a saturate before the search (its facts are not logged) and the
+imports of `par` are outside it. The chains and the core stay in the
+table for a VeriPB writer or an interpolant to come.
+
+`--lrat <base>` writes the replayed proof as `<base>.cnf` and
+`<base>.lrat` (under `--outdir`) and checks them (`varp_lrat`); it
+implies `--proof-output memory`. LRAT is DRAT with hints: every learnt
+clause names the clauses it follows from, in an order where each is
+unit under the negation of the clause and the earlier hints, the last
+falsified, so a checker needs unit propagation only. The cnf is the
+formula as the clone held it, folded at level 0 (a clause with a true
+literal left out, false literals dropped), numbered 1..N with varp's
+own variable numbers; a clause learnt at log step S has id N + S. The
+hints are the antecedent chain in post-order of the implication graph.
+`varp_lrat:check/2` is a checker of our own; `lrat-check` and
+`cake_lpr` read the same two files. LRAT states clauses only: with
+the rules of `--ops pb` in the formula nothing is written, `--veripb`
+is the format for those.
+
+    varp --lrat pig6 sat bj n=6 formulas/varp/pigeon.varp
+    % proof: 153 learnt clauses, 0 deleted, 153 checked; the refutation uses 148 learnt and 81 of 81 original clauses (0.01s)
+    % lrat: pig6.cnf 81 clauses, pig6.lrat 153 lines, check ok
+
+`--veripb <base>` writes the same proof for the pseudo-Boolean
+checker VeriPB (`varp_veripb`): `<base>.opb` is the folded formula,
+the clauses as `>= 1` constraints with the ids of the cnf and then
+the rules of `--ops pb`, a `>=` rule as itself and an equality as two
+inequalities, a guarded one with a split variable as the `opb` plugin
+writes it; `<base>.pbp` (version 2.0) loads it with `f N`, derives
+every learnt clause with a `rup` step, hinted with the chain when the
+formula is clauses only and unhinted when it has rules (a rule
+explains its propagations to the search, not to the replay, so the
+chains are not whole there and VeriPB propagates over everything
+itself), deletes with `del id`, and concludes `UNSAT` with the id of
+`rup >= 1 ;`, the empty clause. Nothing checks it here; `veripb
+<base>.opb <base>.pbp` does. The `pol` steps that would certify
+`--eliminate`'s rows and learnt rules are the next thing to write.
 
 Underflow is a result that is tiny, below the normal range before
 rounding, and inexact; an exact subnormal (`2^-100 * 2^-33`) is not

@@ -40,7 +40,7 @@
 -export([decl_type/2, decl_type/3, decl_width/3, float_spec/1, nif_type/1]).   %% fixed point and float declarations
 -export([each_variable/2]).
 -export([fold_unbound/3]).
--export([eval_meta/2]).
+-export([eval_meta/2, eval_domain/2]).
 -export([del_clause/2]).
 -export([del_unused_clauses/1]).
 -export([clean_clauses/1, clean_clauses/2]).
@@ -161,6 +161,8 @@ new(OptMap) when is_map(OptMap) ->
 		       undefined;
 		   user ->
 		       user;
+		   memory ->
+		       varp_proof:open();
 		   text ->
 		       {ok,Fd} = 
 			   file:open(Filename, [raw,write,delayed_write]),
@@ -4820,6 +4822,7 @@ proof_output(Bs, $c, Text) ->  %% non-standard
     case want_proof_output(Bs) of
 	false -> ok;
 	binary -> ignore;
+	memory -> ignore;
 	user ->
 	    io:put_chars(user, ["c ",Text,"\n"]);
 	_ ->
@@ -4828,6 +4831,9 @@ proof_output(Bs, $c, Text) ->  %% non-standard
 proof_output(Bs, Prefix, Clause) ->
     case want_proof_output(Bs) of
 	false -> ok;
+	memory ->
+	    Kind = if Prefix =:= $a -> a; Prefix =:= $d -> d end,
+	    varp_proof:add(Bs#bs.proof_fd, Kind, lookup_clause(Bs, Clause));
 	binary ->
 	    Clause1 = lookup_clause(Bs, Clause),
 	    %% fixme: lookup literals!

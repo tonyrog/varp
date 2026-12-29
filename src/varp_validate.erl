@@ -214,6 +214,7 @@ variable({p,Name,Args}, Bs) ->
 
 close_proof_output(Bs) ->
     case Bs#bs.proof_fd of
+	{memory, _} -> ok;
 	undefined -> ok;
 	user -> ok;
 	Fd -> file:close(Fd)
