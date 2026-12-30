@@ -523,3 +523,30 @@ phase_default_test() ->
     Plain = "declare X:3; X == 1",
     ?assertEqual(true, Phase(Plain, [{satisfy,[]}], #{})),
     ?assertEqual(false, Phase(Plain, [{satisfy,[]}], #{phase => false})).
+
+%% --invariant: the certificate of a proof by interpolation is a
+%% formula over the system, unsatisfiable exactly when the invariant
+%% is inductive and implies the property; a weakened one has a model
+certificate_test_() ->
+    {timeout, 300, fun() ->
+	Dir = varp_tc:tmpdir(),
+	Island = filename:join(varp_tc:formula_dir("varp"), "island_system.varp"),
+	Cert = filename:join(Dir, "island.cert.varp"),
+	{0, Out} = varp_tc:cli(["bmc", "--interpolate", "true", "--k-max", "6",
+				"--invariant", Cert, Island]),
+	?assertMatch({match, _}, re:run(Out, "% TRUE")),
+	{ok, Text} = file:read_file(Cert),
+	?assertMatch({match, _}, re:run(Text, "^import \"", [multiline])),
+	?assertMatch({match, _}, re:run(Text, "define itp_inv\\(t\\)")),
+	{0, Out2} = varp_tc:cli(["sat", "bj", Cert]),
+	?assertMatch({match, _}, re:run(Out2, "% 0")),
+	%% the property alone is not inductive: drop the invariant
+	Weak = re:replace(Text, "define itp_inv\\(t\\) true and\n  \\(.*?\\);\n",
+			  "define itp_inv(t) true and (not (st(t) == 1));\n",
+			  [{return, binary}, dotall]),
+	?assertNotEqual(Text, Weak),
+	WeakFile = filename:join(Dir, "island_weak.cert.varp"),
+	ok = file:write_file(WeakFile, Weak),
+	{0, Out3} = varp_tc:cli(["sat", "bj", WeakFile]),
+	?assertMatch({match, _}, re:run(Out3, "% 1"))
+    end}.

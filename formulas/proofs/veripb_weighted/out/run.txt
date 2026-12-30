@@ -1,0 +1,3 @@
+% proof: 372 learnt clauses, 0 deleted, 372 checked; the refutation uses 103 learnt and 1740 of 3040 original clauses (0.13s)
+% veripb: out/factor.opb 3049 constraints, out/factor.pbp 372 steps
+% 0

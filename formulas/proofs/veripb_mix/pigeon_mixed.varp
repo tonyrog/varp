@@ -1,0 +1,6 @@
+// pigeonhole, mixed: each pigeon in exactly one hole as a cardinality
+// rule, no two pigeons in a hole as clauses
+define N 6;
+declare P(i=1..N+1, j=1..N);
+([A i=1..N+1] [EQ 1, j=1..N] P(i,j)) and
+([A j=1..N] [A p=1..N+1] [A q=1..N+1, p<q] not (P(p,j) and P(q,j)))

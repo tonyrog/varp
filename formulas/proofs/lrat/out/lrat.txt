@@ -1,0 +1,1 @@
+lrat: ok, 133 original clauses, 756 steps, the empty clause derived

@@ -1,0 +1,3 @@
+% proof: 756 learnt clauses, 0 deleted, 756 checked; the refutation uses 726 learnt and 133 of 133 original clauses (0.05s)
+% lrat: out/pigeon.cnf 133 clauses, out/pigeon.lrat 756 lines, check ok
+% 0

@@ -1,0 +1,2 @@
+% proof: 153 learnt clauses, 0 deleted, 153 checked; the refutation uses 148 learnt and 81 of 81 original clauses (0.01s)
+VALIDATED

@@ -172,7 +172,8 @@ proof_validate_test_() ->
 			     run(F, [{satisfy,[]},
 				     {validate,[{type,binary},{file,Path}]}])
 		     end),
-	     ?assert(lists:member(element(1,Out),[?DONE,?CONTINUE]))
+	     %% the log replays to the empty clause: the formula is refuted
+	     ?assertEqual(?INCONSISTENT, element(1,Out))
      end}.
 
 %% validate on a missing proof file must fail gracefully

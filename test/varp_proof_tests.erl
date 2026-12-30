@@ -144,3 +144,32 @@ veripb_rules_test_() ->
 	?assert(length(Rups) > 0),
 	?assertEqual(<<"rup >= 1 ;">>, binary:part(lists:last(Rups), 0, 10))
     end}.
+
+%% validate: the text and the binary log read back and replayed on
+%% the formula built from the same file; a log of another formula
+%% is refused
+validate_test_() ->
+    {timeout, 120, fun() ->
+	Dir = varp_tc:tmpdir(),
+	Pigeon = filename:join(varp_tc:formula_dir("varp"), "pigeon.varp"),
+	{0, _} = varp_tc:cli(["--proof-output", "text", "--outdir", Dir,
+			      "--proof-file", "pv.drup", "sat", "bj", "n=6", Pigeon]),
+	{0, Out1} = varp_tc:cli(["validate", "-t", "text", "-f", filename:join(Dir, "pv.drup"),
+			       "n=6", Pigeon]),
+	?assertMatch({match, _}, re:run(Out1, "VALIDATED")),
+	?assertMatch({match, _}, re:run(Out1, "153 learnt clauses")),
+	{0, _} = varp_tc:cli(["--proof-output", "binary", "--outdir", Dir,
+			      "--proof-file", "pv.bin", "sat", "bj", "n=6", Pigeon]),
+	{0, Out2} = varp_tc:cli(["validate", "-t", "binary", "-f", filename:join(Dir, "pv.bin"),
+			       "n=6", Pigeon]),
+	?assertMatch({match, _}, re:run(Out2, "VALIDATED")),
+	{_, Out3} = varp_tc:cli(["validate", "-t", "text", "-f", filename:join(Dir, "pv.drup"),
+			       "n=7", Pigeon]),
+	?assertMatch({match, _}, re:run(Out3, "INVALID")),
+	%% a step inserted by hand: not derivable
+	{ok, Log} = file:read_file(filename:join(Dir, "pv.drup")),
+	ok = file:write_file(filename:join(Dir, "pv_bad.drup"), [<<"P(1,1) P(1,2) 0\n">>, Log]),
+	{_, Out4} = varp_tc:cli(["validate", "-t", "text", "-f", filename:join(Dir, "pv_bad.drup"),
+			       "n=6", Pigeon]),
+	?assertMatch({match, _}, re:run(Out4, "1 not derivable"))
+    end}.

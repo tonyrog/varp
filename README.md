@@ -579,11 +579,22 @@ Proof output:
     --veripb <base>                        ()
     --outdir <dir>                         ()
 
-`text` is readable (symbol names), `binary` is what the `validate`
-plugin reads back:
+`text` is readable (symbol names), `binary` is the same log
+compressed. Both are DRUP: the learnt clauses in the order they were
+installed, the deletions, the empty clause last. The `validate`
+plugin reads either back and replays it on the formula built from
+the same file and options, the replay described below:
 
-    varp --proof-output binary --outdir /tmp sat bj file.varp
-    varp validate -t binary -f /tmp/proof.out sat file.varp
+    varp --proof-output text --outdir /tmp --proof-file pigeon.drup sat bj n=6 formulas/varp/pigeon.varp
+    varp validate -t text -f /tmp/pigeon.drup n=6 formulas/varp/pigeon.varp
+    % proof: 153 learnt clauses, 0 deleted, 153 checked; the refutation uses 148 learnt and 81 of 81 original clauses (0.01s)
+    VALIDATED
+
+`INVALID` names the steps the formula cannot derive (a log of another
+formula, or a step inserted by hand), `NO REFUTATION` a log that does
+not end in the empty clause. `formulas/proofs/` has one directory per
+proof format with the flags, the reason for the format, and a check
+script; `make -C formulas/proofs check` runs them all.
 
 `memory` keeps the log in RAM and replays it when the run is over
 (`varp_proof`). The log is a DRUP trace: the learnt clauses in the
@@ -732,6 +743,8 @@ prints a counterexample as a trace, one row per step:
                 --trace <bool>             print the trace           (true)
                 --induction <bool>         prove an invariant by k-induction (false)
                 --interpolate <bool>       prove an invariant by interpolation (false)
+                --invariant <file>         with --interpolate: write the invariant
+                                           found as a checkable varp formula ()
                 --property <macro>         which property, e.g. dining_invariant
                 --incremental <bool>       one clause database for all bounds (true)
                 --saturate <N>             probe every new step at level N  (0)

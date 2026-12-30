@@ -1,0 +1,14 @@
+// Inductive invariant found by bmc --interpolate for system synth, property
+//   invariant (not (st(t) == 1))
+// Check: varp sat bj <this file>.  % 0 (unsatisfiable) means the invariant
+// holds initially, is kept by every step and implies the property, so the
+// property holds in every reachable state.  0 images, 0 shared nodes.
+import "island.varp";
+define itp_defs(t) true;
+define itp_inv(t) true and
+  (((st(t) == 0) and (c(t) == 0)));
+define itp_prop(t) true and (not (st(t) == 1));
+// the base case, the step, the property
+(synth_init(0) and itp_defs(0) and not itp_inv(0)) or
+(itp_defs(0) and itp_defs(1) and itp_inv(0) and synth_next(1) and not itp_inv(1)) or
+(itp_defs(0) and itp_inv(0) and not itp_prop(0))

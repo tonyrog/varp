@@ -1,0 +1,1 @@
+pbp: ok, 20 constraints loaded, 648 rup steps, contradiction 668

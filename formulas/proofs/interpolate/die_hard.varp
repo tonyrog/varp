@@ -1,0 +1,29 @@
+// DIE HARD as a transition system, see doc/MODEL_CHECKING.md, with
+// an unreachable goal: a 3 litre jug L and a 5 litre jug B cannot
+// measure 6 litres.  bmc alone can only say that no bound up to
+// k-max reaches it; k-induction does not close it either, the jug
+// states loop.  Interpolation proves it:
+//
+//     varp bmc --interpolate true --k-max 10 --invariant cert.varp die_hard.varp
+//
+// and cert.varp is the proof: unsatisfiable exactly when the states
+// it names are inductive and exclude B == 6.
+
+system jugs {
+    state B(time):4, L(time):4;
+    input fill_small, fill_big, empty_small, empty_big,
+          small_to_big, big_to_small;
+
+    init  B == 0 and L == 0;
+
+    next  [EQ 1](fill_small, fill_big, empty_small, empty_big,
+                 small_to_big, big_to_small) and
+          (fill_small   -> ('L == 3 and 'B == B)) and
+          (fill_big     -> ('B == 5 and 'L == L)) and
+          (empty_small  -> ('L == 0 and 'B == B)) and
+          (empty_big    -> ('B == 0 and 'L == L)) and
+          (small_to_big -> ('B == min(B + L, 5) and 'L == L - ('B - B))) and
+          (big_to_small -> ('L == min(B + L, 3) and 'B == B - ('L - L)));
+
+    reach B == 6;
+}

@@ -1,0 +1,1 @@
+pbp: FAILED at line 18: not implied by unit propagation: +1 ~x1 >= 1

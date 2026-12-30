@@ -35,7 +35,7 @@
 
 -module(varp_interpolate).
 
--export([query/7, implies/6, size/1]).
+-export([query/7, implies/6, size/1, certificate/4]).
 
 -include("varp.hrl").
 
@@ -43,7 +43,9 @@
 -type disjunct() :: init | {itp, dag()}.
 %% a dag: the root and the nodes, a node an and/or over references;
 %% a leaf a bit of a symbol, shifted to step 0
--type ref() :: boolean() | {lit, boolean(), {binary(), [integer()], integer()}}
+%% a leaf: the polarity, the symbol's name and arguments, the bit,
+%% and the width (0 for a boolean)
+-type ref() :: boolean() | {lit, boolean(), {binary(), [integer()], integer(), integer()}}
 	     | {node, integer()}.
 -type dag() :: {ref(), #{ integer() => {'and' | 'or', [ref()]} }}.
 
@@ -397,14 +399,14 @@ to_symbols({Root, Nodes}, Vp, GOpts) ->
     Syms = symbols(Vp),
     Leaf = fun({lit, L}) ->
 		   case maps:find(abs(L), Syms) of
-		       {ok, {Name, Args, Bit, Neg}} ->
+		       {ok, {Name, Args, Bit, Neg, W}} ->
 			   Pos = maps:get(Name, Times, length(Args) - 1),
 			   case lists:nth(Pos + 1, Args) of
 			       1 -> ok;
 			       _ -> throw({interpolate, {not_step_one, Name, Args}})
 			   end,
 			   {Before, [_|After]} = lists:split(Pos, Args),
-			   {lit, (L > 0) xor Neg, {Name, Before ++ [0] ++ After, Bit}};
+			   {lit, (L > 0) xor Neg, {Name, Before ++ [0] ++ After, Bit, W}};
 		       error ->
 			   throw({interpolate, {not_a_symbol, abs(L)}})
 		   end;
@@ -413,18 +415,19 @@ to_symbols({Root, Nodes}, Vp, GOpts) ->
     {Leaf(Root),
      maps:map(fun(_, {Op, Refs}) -> {Op, [Leaf(R) || R <- Refs]} end, Nodes)}.
 
-%% Var => {Name, Args, Bit, Negated} from the symbol table
+%% Var => {Name, Args, Bit, Negated, Width} from the symbol table,
+%% the width 0 for a boolean
 symbols(Vp) ->
     symbols_(Vp, varp_nif:first_symbol(Vp), #{}).
 symbols_(_Vp, false, Acc) -> Acc;
 symbols_(Vp, Sym = {Name, Args}, Acc) ->
     Acc1 = case varp_nif:find_symbol(Vp, Sym) of
 	       {_Type, L} when is_integer(L) ->
-		   Acc#{ abs(L) => {Name, Args, 0, L < 0} };
+		   Acc#{ abs(L) => {Name, Args, 0, L < 0, 0} };
 	       {_Type, Lits} when is_list(Lits) ->
 		   {Acc0, _} = lists:foldl(
 				 fun(L, {M, I}) when is_integer(L) ->
-					 {M#{ abs(L) => {Name, Args, I, L < 0} }, I + 1};
+					 {M#{ abs(L) => {Name, Args, I, L < 0, length(Lits)} }, I + 1};
 				    (_, {M, I}) -> {M, I + 1}
 				 end, {Acc, 0}, Lits),
 		   Acc0;
@@ -439,11 +442,11 @@ build_dag({Root, Nodes}, Bs) ->
 
 build_ref(B, _Nodes, Acc) when is_boolean(B) ->
     {B, Acc};
-build_ref({lit, Pos, {Name, Args, Bit}}, _Nodes, {Bs, Memo}) ->
+build_ref({lit, Pos, {Name, Args, Bit, _W}}, _Nodes, {Bs, Memo}) ->
     {V, Bs1} = varp_formula:build({p, Name, [{const, A} || A <- Args]}, Bs),
     L = case V of
 	    {bool, X} -> X;
-	    {_Type, _W, Xs} -> lists:nth(Bit + 1, Xs)
+	    {_Type, _Width, Xs} -> lists:nth(Bit + 1, Xs)
 	end,
     {neg(L, Pos), {Bs1, Memo}};
 build_ref({node, Id}, _Nodes, Acc = {_, Memo}) when is_map_key(Id, Memo) ->
@@ -505,3 +508,99 @@ implies(Dag, R, Info, As, Do, GOpts) ->
 
 %% the gates of an interpolant
 size({_Root, Nodes}) -> maps:size(Nodes).
+
+%% ------------------------------------------------------------------
+%% The certificate of a proof by interpolation: a varp file that
+%% imports the system and whose formula is unsatisfiable exactly when
+%% the states R the proof closed are an inductive invariant that
+%% implies the property.  R is the initial states or the images; a
+%% dag node referred to more than once is a declared variable
+%% itp<Image>_<Id>(t) defined by an equivalence (Tseitin), so the
+%% text stays the size of the dag.  bmc --invariant writes it; `varp
+%% sat bj <file>' answering % 0 checks it with nothing of the
+%% interpolation involved.
+%% ------------------------------------------------------------------
+certificate(R, Info = #{ name := SysName, init := InitName, next := NextName },
+	    Kind, GOpts) ->
+    Defs = maps:get(defs, GOpts, #{}),
+    Times = maps:get(times, GOpts, #{}),
+    T = <<"t">>,
+    Init = case maps:find({InitName, 1}, Defs) of
+	       {ok, [{[T0], Body}]} -> varp_format:format_expr(subst(T0, T, Body), []);
+	       _ -> throw({interpolate, {no_init, InitName}})
+	   end,
+    {Kind, P0} = lists:keyfind(Kind, 1, maps:get(props, Info)),
+    Prop = varp_format:format_expr(subst(<<"$t">>, T, P0), []),
+    Images = [format_dag(Dag, I, Times, T)
+	      || {I, {itp, Dag}} <- lists:zip(lists:seq(1, length(R) - 1), tl(R))],
+    Declares = lists:append([D || {D, _, _} <- Images]),
+    Equivs = lists:append([E || {_, E, _} <- Images]),
+    Exprs = [X || {_, _, X} <- Images],
+    File = maps:get(file, GOpts, ""),
+    ["// Inductive invariant found by bmc --interpolate for system ", SysName,
+     ", property\n//   ", atom_to_list(Kind), " ", Prop, "\n",
+     "// Check: varp sat bj <this file>.  % 0 (unsatisfiable) means the invariant\n",
+     "// holds initially, is kept by every step and implies the property, so the\n",
+     "// property holds in every reachable state.  ", integer_to_list(length(Exprs)),
+     " images, ", integer_to_list(length(Declares)), " shared nodes.\n",
+     "import \"", File, "\";\n",
+     case Declares of
+	 [] -> "";
+	 _ -> ["declare ", lists:join(", ", [[N, "(t)"] || N <- Declares]), ";\n"]
+     end,
+     "define itp_defs(t) true", [[" and\n  (", E, ")"] || E <- Equivs], ";\n",
+     "define itp_inv(t) true and\n  (", lists:join(" or\n   ", [Init | Exprs]), ");\n",
+     "define itp_prop(t) true and ",
+     case Kind of invariant -> Prop; reach -> ["not ", Prop] end, ";\n",
+     "// the base case, the step, the property\n",
+     "(", InitName, "(0) and itp_defs(0) and not itp_inv(0)) or\n",
+     "(itp_defs(0) and itp_defs(1) and itp_inv(0) and ", NextName,
+     "(1) and not itp_inv(1)) or\n",
+     "(itp_defs(0) and itp_inv(0) and not itp_prop(0))\n"].
+
+%% From for To in an expression
+subst(From, To, From) -> To;
+subst(From, To, L) when is_list(L) -> [subst(From, To, X) || X <- L];
+subst(From, To, Tu) when is_tuple(Tu) ->
+    list_to_tuple([subst(From, To, X) || X <- tuple_to_list(Tu)]);
+subst(_From, _To, X) -> X.
+
+%% a dag as {Declares, Equivalences, Expr}: the shared nodes declared
+%% and defined, the rest inline
+format_dag({Root, Nodes}, Img, Times, T) ->
+    %% how often each node is referred to
+    Refs = lists:foldl(fun({node, Id}, M) -> maps:update_with(Id, fun(N) -> N + 1 end, 1, M);
+			  (_, M) -> M
+		       end, #{},
+		       [Root | lists:append([Rs || {_, Rs} <- maps:values(Nodes)])]),
+    Shared = [Id || Id <- lists:sort(maps:keys(Nodes)), maps:get(Id, Refs, 0) > 1],
+    Name = fun(Id) -> ["itp", integer_to_list(Img), "_", integer_to_list(Id)] end,
+    St = #{ nodes => Nodes, times => Times, shared => Shared, name => Name, t => T },
+    {[Name(Id) || Id <- Shared],
+     [[Name(Id), "(t) == ", format_node(Id, St)] || Id <- Shared],
+     format_ref(Root, St)}.
+
+format_node(Id, St = #{ nodes := Nodes }) ->
+    {Op, Refs} = maps:get(Id, Nodes),
+    Sep = case Op of 'and' -> " and "; 'or' -> " or " end,
+    ["(", lists:join(Sep, [format_ref(R, St) || R <- Refs]), ")"].
+
+format_ref(true, _St) -> "true";
+format_ref(false, _St) -> "false";
+format_ref({lit, Pos, {Name, Args, Bit, W}}, #{ times := Times, t := T }) ->
+    TPos = maps:get(Name, Times, length(Args) - 1),
+    {Before, [_|After]} = lists:split(TPos, Args),
+    As = [integer_to_list(A) || A <- Before] ++ [binary_to_list(T)]
+	++ [integer_to_list(A) || A <- After],
+    Atom = [binary_to_list(Name), "(", lists:join(",", As), ")"],
+    case {W, Pos} of
+	{0, true} -> Atom;
+	{0, false} -> ["not ", Atom];
+	{_, true} -> ["((", Atom, " & ", integer_to_list(1 bsl Bit), ") != 0)"];
+	{_, false} -> ["((", Atom, " & ", integer_to_list(1 bsl Bit), ") == 0)"]
+    end;
+format_ref({node, Id}, St = #{ shared := Shared, name := Name }) ->
+    case lists:member(Id, Shared) of
+	true -> [Name(Id), "(t)"];
+	false -> format_node(Id, St)
+    end.

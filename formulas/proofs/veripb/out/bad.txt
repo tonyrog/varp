@@ -1,0 +1,1 @@
+pbp: FAILED at line 5: not implied by unit propagation: +1 ~x41 +1 x33 +1 x23 +1 x24 +1 x25 +1 x43 +1 x44 +1 x45 +1 x29 +1 x30 +1 x31 +1 x22 >= 2

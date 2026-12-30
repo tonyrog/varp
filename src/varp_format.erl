@@ -18,6 +18,7 @@
 -export([format_symbol/1]).
 -export([format_meta/1]).
 -export([format_internal_symbol/1]).
+-export([format_expr/1, format_expr/2]).
 
 %% -export([fmt_v/2, fmt_q/2]).
 
@@ -415,3 +416,69 @@ fmt_set([I|Is=[J|_]]) when is_integer(I), is_integer(J) ->
     [integer_to_list(I),","|fmt_set(Is)].
 
 -endif.
+
+
+%% ------------------------------------------------------------------
+%% A parsed expression back as varp text, fully parenthesised.  The
+%% second argument names parameters to leave out of an atom's
+%% argument list: the step parameter of a system's init/next/property
+%% macros, so that B($t) comes out as B, as it is written in a
+%% property.  A node the printer does not know is thrown as
+%% {unsupported, Node}.
+%% ------------------------------------------------------------------
+format_expr(E) -> format_expr(E, []).
+
+format_expr(true, _Drop) -> "true";
+format_expr(false, _Drop) -> "false";
+format_expr(N, _Drop) when is_integer(N) -> integer_to_list(N);
+format_expr({const, N}, _Drop) when is_integer(N) -> integer_to_list(N);
+format_expr({uint, _W, N}, _Drop) when is_integer(N) -> integer_to_list(N);
+format_expr({sint, _W, N}, _Drop) when is_integer(N) -> integer_to_list(N);
+format_expr({p, Name, Args}, Drop) when is_binary(Name) ->
+    case [A || A <- Args, not lists:member(A, Drop)] of
+	[] -> binary_to_list(Name);
+	As -> [binary_to_list(Name), "(",
+	       lists:join(",", [format_expr(A, Drop) || A <- As]), ")"]
+    end;
+format_expr(V, _Drop) when is_binary(V) -> binary_to_list(V);   %% a parameter
+format_expr({lop, Op, A}, Drop) ->
+    ["(", unary_op(Op), format_expr(A, Drop), ")"];
+format_expr({op, Op, A}, Drop) ->
+    ["(", unary_op(Op), format_expr(A, Drop), ")"];
+format_expr({lop, Op, A, B}, Drop) ->
+    ["(", format_expr(A, Drop), " ", binary_op(Op), " ", format_expr(B, Drop), ")"];
+format_expr({op, Op, A, B}, Drop) ->
+    ["(", format_expr(A, Drop), " ", binary_op(Op), " ", format_expr(B, Drop), ")"];
+format_expr(Node, _Drop) ->
+    throw({unsupported, Node}).
+
+unary_op('not') -> "not ";
+unary_op('neg') -> "-";
+unary_op('pos') -> "+";
+unary_op('bnot') -> "~";
+unary_op(Op) -> throw({unsupported, Op}).
+
+binary_op('and') -> "and";
+binary_op('or') -> "or";
+binary_op('xor') -> "xor";
+binary_op('imp') -> "->";
+binary_op('eq') -> "==";
+binary_op('neq') -> "!=";
+binary_op('alias') -> ":=";
+binary_op('lt') -> "<";
+binary_op('lte') -> "<=";
+binary_op('gt') -> ">";
+binary_op('gte') -> ">=";
+binary_op('add') -> "+";
+binary_op('sub') -> "-";
+binary_op('mul') -> "*";
+binary_op('div') -> "/";
+binary_op('rem') -> "%";
+binary_op('shl') -> "<<";
+binary_op('shr') -> ">>";
+binary_op('rol') -> "<<<";
+binary_op('ror') -> ">>>";
+binary_op('band') -> "&";
+binary_op('bor') -> "|";
+binary_op('bxor') -> "^";
+binary_op(Op) -> throw({unsupported, Op}).

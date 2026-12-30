@@ -110,6 +110,14 @@ options() ->
 	    "of the reachable states, iterated to a fixpoint. TRUE, FALSE "
 	    "with a trace, or UNKNOWN past k-max."
       },
+     #{ long => "invariant",
+	key => invariant,
+	spec => string,
+	default => "",
+	description => "With --interpolate: write the inductive invariant the "
+	    "proof found to this file, a varp formula over the system that "
+	    "is unsatisfiable exactly when the invariant holds (varp sat bj)."
+      },
      #{ long => "incremental",
 	key => incremental,
 	spec => {enum,[?BOOL]},
@@ -214,7 +222,9 @@ drive(Do, Assignments, Formula0, GOpts0, Param) ->
 		      Do1, Assignments, GOpts#{ print => false, method => collect });
 	{_, true} ->
 	    interpolation(KMin, KMax, Step, Trace, Print, Formula, Bound,
-			  Do1, Assignments, GOpts#{ print => false, method => collect });
+			  Do1, Assignments,
+			  GOpts#{ print => false, method => collect,
+				  invariant_file => maps:get(invariant, Param, "") });
 	_ ->
 	    %% A model means different things in the two modes: refuting a
 	    %% property, or simply a run of the system. Say which.
@@ -400,6 +410,7 @@ image_itp(K, R, I, KMax, Step, Trace, Print, Info, Kind, Do, As, GOpts) ->
 			 "implies the states so far: fixpoint\n", [K, Ts, I+1, Size]),
 		    result(Print, "bmc: proved by interpolation at k=~w, ~w images\n",
 			   [K, I+1]),
+		    write_invariant(R, Info, Kind, Print, GOpts),
 		    result(Print, "% TRUE\n", []),
 		    {?INCONSISTENT, [], undefined};
 		false ->
@@ -714,6 +725,28 @@ result(false, _Fmt, _Args) -> ok;
 result(Out, Fmt, Args) when is_function(Out, 1) ->
     Out(lists:flatten(io_lib:format(Fmt, Args)));
 result(_, Fmt, Args) -> io:format(Fmt, Args).
+
+%% --invariant <file>: the certificate of the proof, a varp file
+%% importing the system whose formula is unsatisfiable exactly when
+%% the states R the proof closed are inductive and imply the
+%% property (varp_interpolate:certificate/4)
+write_invariant(R, Info, Kind, Print, GOpts) ->
+    case maps:get(invariant_file, GOpts, "") of
+	"" -> ok;
+	File0 ->
+	    File = case maps:get(outdir, GOpts, "") of
+		       "" -> File0;
+		       Dir -> filename:join(Dir, File0)
+		   end,
+	    try
+		Text = varp_interpolate:certificate(R, Info, Kind, GOpts),
+		ok = file:write_file(File, Text),
+		info(GOpts, Print, "bmc: invariant written to ~s\n", [File])
+	    catch
+		throw:Reason ->
+		    result(Print, "bmc: invariant not written: ~p\n", [Reason])
+	    end
+    end.
 
 %% the trace table, when wanted
 trace_out(true, Print, Model, GOpts) when Print =/= false ->

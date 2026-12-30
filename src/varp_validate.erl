@@ -2,13 +2,22 @@
 %%% @copyright (C) 2019, Tony Rogvall
 %%% @doc
 %%%    varp plugin to validate a proof log
+%%%
+%%%    The log written by --proof-output text|binary is read back
+%%%    into the proof table and replayed against the formula as
+%%%    built, the same replay --proof-output memory does on the
+%%%    search's own log (varp_proof): every learnt clause is checked
+%%%    by RUP, the refutation is marked back to its core.  The
+%%%    formula is built from the same file and options as the run
+%%%    that wrote the log; a step the formula cannot derive is
+%%%    reported as not derivable.
 %%% @end
 %%% Created : 18 Jun 2019 by Tony Rogvall <tony@rogvall.se>
 
 -module(varp_validate).
 -behaviour(varp_plugin).
-
 -export([options/0, run/2]).
+-export([read_steps/3]).
 
 -include("varp.hrl").
 
@@ -23,7 +32,8 @@ options() ->
 		  {"text", text},
 		  {"binary", binary}]},
 	default => undefined,
-	description => "Proof type."
+	description => "Proof type: text or binary, the --proof-output "
+	    "of the run that wrote the log."
       },
      #{ long => "file",
 	short => "f",
@@ -35,8 +45,6 @@ options() ->
     ].
 
 run(Bs, Param) when is_record(Bs, bs), is_map(Param) ->
-    ?dbg("Decls = ~p\n", [Bs#bs.decls]),
-    ?dbg("Var = ~p\n", [Bs#bs.vs]),
     T = case maps:get(type, Param) of
 	    undefined -> varp_nif:getopt(Bs#bs.vp, proof_output);
 	    Type -> Type
@@ -50,167 +58,160 @@ run(Bs, Param) when is_record(Bs, bs), is_map(Param) ->
 		end;
 	    File -> File
 	end,
-    close_proof_output(Bs), %% reopen later?
-    case file:open(F, [read,binary,raw,read_ahead]) of
-	{ok,Fd} ->
-	    Res = validate_loop(Fd, T, Bs, 0),
-	    file:close(Fd),
-	    Res;
-	{error,Reason} ->
-	    io:format("error: file error ~p\n", [Reason]),
-	    {?ERROR, "file error", Bs}
+    close_proof_output(Bs),
+    case read_steps(F, T, Bs) of
+	{ok, Steps} ->
+	    validate(Steps, Bs);
+	{error, Reason} ->
+	    io:format("error: ~s\n", [format_error(Reason)]),
+	    {?ERROR, "read error", Bs}
     end.
 
-validate_loop(Fd,Type,Bs, I) ->
-    I1 = I+1,
-    if 	I1 rem 32000 =:= 0 ->
-	    io:put_chars(".\n"); 
-	I1 rem 1000 =:= 0 ->
-	    io:put_chars(".");
-	true ->
-	    ok
-    end,
-    case read_clause(Fd,Type,Bs) of
-	eof ->
-	    io:format("\nVALIDATED\n"),
-	    {?CONTINUE,[],Bs};
-	error ->
-	    io:format("\nREAD ERROR\n"),
-	    {?ERROR,"read error",Bs};
-	{a,Clause} ->
-	    ?dbg("add clause ~w\n", [Clause]),
-	    0 = varp_nif:push(Bs#bs.vp),
-	    Res = eval_neg_literal_list(Bs, Clause),
-	    varp_nif:pop(Bs#bs.vp),
-	    case Res of
-		false -> %% ok valid
-		    case varp_nif:add_clause(Bs#bs.vp, Clause, gamma) of
-			true -> ok;
-			{true,_} -> ok
-		    end,
-		    case varp_nif:bcp(Bs#bs.vp) of
-			false ->
-			    case read_clause(Fd,Type,Bs) of
-				{a,[]} ->
-				    io:format("\nVALIDATED\n");
-				EClause ->
-				    io:format("\nUNSATISFIABLE, INVALID ~w\n",
-					      [EClause])
-			    end,
-			    {?INCONSISTENT,[],Bs};
-			true ->
-			    validate_loop(Fd,Type,Bs,I1)
-		    end;
-		true ->
-		    io:format("\nINVALID step=~w ~w\n", [I1,Clause]),
-		    io:format("\nINVALID\n"),
-		    {?ERROR,"invalid",Bs}
+%% the steps into a proof table, the clone of the formula as it stands
+%% (the replay asserts the main literal itself, as the search did),
+%% and the replay
+validate(Steps, Bs) ->
+    P = varp_proof:open(),
+    try
+	lists:foreach(fun({Kind, Clause}) -> varp_proof:add(P, Kind, Clause) end,
+		      Steps),
+	varp_proof:clone(P, Bs#bs.vp),
+	Summary = varp_proof:replay(P, Bs),
+	io:format("% ~s\n", [varp_proof:format_summary(Summary)]),
+	case Summary of
+	    #{ replayed := false } ->
+		io:format("NO REFUTATION\n"),
+		{?CONTINUE, [], Bs};
+	    #{ failed := [] , refuted := R } when R =/= false ->
+		io:format("VALIDATED\n"),
+		{?INCONSISTENT, [], Bs};
+	    #{ failed := Failed } ->
+		io:format("INVALID: ~w steps not derivable\n", [length(Failed)]),
+		{?ERROR, "invalid", Bs}
+	end
+    after
+	varp_proof:close(P)
+    end.
+
+%% ------------------------------------------------------------------
+%% Reading the log: [{a | d, [Literal]}], the clauses in the
+%% variable numbers of Bs
+%% ------------------------------------------------------------------
+
+read_steps(File, Type, Bs) ->
+    case file:read_file(File) of
+	{ok, Bin} when Type =:= binary ->
+	    try {ok, binary_steps(Bin, [])}
+	    catch throw:Reason -> {error, Reason}
 	    end;
-	{d,Clause} ->
-	    %% what tests must be done?
-	    %% io:format("DELETE ~w\n", [Clause]),
-	    CIX = varp_nif:find_clause(Bs#bs.vp, Clause),
-	    %% io:format("  INDEX: ~w:~w\n", [(_CIX bsr 30),
-	    %%            (CIX band 16#3fffffff)]),
-	    ok = varp_nif:del_clause(Bs#bs.vp, CIX),
-	    validate_loop(Fd,Type,Bs,I1);
-	{c,_Comment} ->
-	    validate_loop(Fd,Type,Bs,I1)
+	{ok, Bin} ->   %% text, user
+	    try {ok, text_steps(Bin, Bs)}
+	    catch throw:Reason -> {error, Reason}
+	    end;
+	{error, Reason} ->
+	    {error, {file, File, Reason}}
     end.
 
-%% moveto varp:vec_neg_bind?
-eval_neg_literal_list(Bs, [Li|Ls]) ->
-    case varp_nif:bind(Bs#bs.vp,-Li) of
-	false -> false;
-	true -> eval_neg_literal_list(Bs, Ls)
-    end;
-eval_neg_literal_list(Bs, []) ->
-    varp_nif:bcp(Bs#bs.vp).
+%% binary: a prefix byte, the literals as 7-bit varints (sign in the
+%% low bit, as varp_nif:compress_clause writes them), a 0 byte
+binary_steps(<<>>, Acc) ->
+    lists:reverse(Acc);
+binary_steps(<<0, Rest/binary>>, Acc) ->   %% the writer's own terminator
+    binary_steps(Rest, Acc);
+binary_steps(<<Prefix, Rest/binary>>, Acc) when Prefix =:= $a; Prefix =:= $d ->
+    {Clause, Rest1} = binary_clause(Rest, []),
+    Kind = if Prefix =:= $a -> a; true -> d end,
+    binary_steps(Rest1, [{Kind, Clause} | Acc]);
+binary_steps(<<Prefix, _/binary>>, _Acc) ->
+    throw({bad_prefix, Prefix}).
 
-read_clause(_Fd, binary,_Bs) ->
-    %% read compressed clause
-    eof;
-read_clause(Fd, _, Bs) ->  %% text/user
-    read_text_clause(Fd, Bs).
+binary_clause(<<0, Rest/binary>>, Acc) ->
+    {lists:reverse(Acc), Rest};
+binary_clause(Bin, Acc) ->
+    {X, Rest} = varint(Bin, 0, 0),
+    L = case X band 1 of
+	    1 -> -(X bsr 1);
+	    0 -> X bsr 1
+	end,
+    binary_clause(Rest, [L | Acc]).
 
-read_text_clause(Fd, Bs) ->
-    case file:read_line(Fd) of
-	eof -> eof;
-	{ok,<<"c ",Text/binary>>} ->
-	    {c, Text};
-	{ok,Line} ->
-	    %% io:format("~s", [Line]),
-	    case varp:tokens(binary_to_list(Line)) of
-		{ok,[{identifier,_Ln,"d"}|Ts]} ->
-		    text_clause(Fd, Bs, Ts, 1, [], d);
-		{ok,[{identifier,_Ln,"a"}|Ts]} ->
-		    text_clause(Fd, Bs, Ts, 1, [], a);
-		{ok,Ts} -> %% fixme: line number from Ts
-		    text_clause(Fd, Bs, Ts, 1, [], a)
-	    end
-    end.
+varint(<<B, Rest/binary>>, Shift, Acc) when B >= 16#80 ->
+    varint(Rest, Shift + 7, Acc bor ((B band 16#7f) bsl Shift));
+varint(<<B, Rest/binary>>, Shift, Acc) ->
+    {Acc bor (B bsl Shift), Rest};
+varint(<<>>, _, _) ->
+    throw(truncated).
 
-read_text_clause(Fd, Bs, Acc, Type, Ln) ->
-    case file:read_line(Fd) of
-	eof -> eof;
-	{ok,Line} ->
-	    case varp:tokens(binary_to_list(Line)) of
-		{ok,Ts} ->
-		    text_clause(Fd, Bs, Ts, Ln, Acc, Type)
-	    end
-    end.
+%% text: one clause a line, "d " before a deletion, "c " a comment,
+%% literals as symbols (!P(1,4)) or numbers, 0 last; a clause may
+%% run over several lines
+text_steps(Bin, Bs) ->
+    Lines = [L || L <- string:split(Bin, "\n", all), L =/= <<>>],
+    text_steps(Lines, Bs, [], []).
 
-text_clause(Fd, Bs, Ts, Ln, Acc, Type) ->
-    case varp_snf:parse(Ts++[{'.',Ln}]) of
-	{ok,CL} ->
+text_steps([], _Bs, [], Acc) ->
+    lists:reverse(Acc);
+text_steps([], _Bs, _Partial, _Acc) ->
+    throw(truncated);
+text_steps([<<"c ", _/binary>> | Lines], Bs, Partial, Acc) ->
+    text_steps(Lines, Bs, Partial, Acc);
+text_steps([Line | Lines], Bs, Partial, Acc) ->
+    {Kind, Text} = case {Partial, Line} of
+		       {[], <<"d ", T/binary>>} -> {d, T};
+		       {[], _} -> {a, Line};
+		       {[{K, _} | _], _} -> {K, Line}
+		   end,
+    Ts = case varp:tokens(binary_to_list(Text)) of
+	     {ok, Ts0} -> Ts0;
+	     Error -> throw({tokens, Line, Error})
+	 end,
+    Prev = lists:append([T || {_, T} <- lists:reverse(Partial)]),
+    case varp_snf:parse(Prev ++ Ts ++ [{'.', 1}]) of
+	{ok, CL} ->
 	    case lists:last(CL) of
 		0 ->
-		    {Type,snf_literals(CL--[0], Bs)};
+		    Clause = [literal(X, Bs) || X <- CL, X =/= 0],
+		    text_steps(Lines, Bs, [], [{Kind, Clause} | Acc]);
 		_ ->
-		    read_text_clause(Fd, Bs, Acc+Ts, Type, Ln+1)
+		    text_steps(Lines, Bs, [{Kind, Ts} | Partial], Acc)
 	    end;
-	Error -> 
-	    Error
+	Err2 ->
+	    throw({parse, Line, Err2})
     end.
 
-%% translate SNF symbols
-snf_literals(CL, Bs) ->
-    snf_literals(CL, Bs, []).
+literal(Li, _Bs) when is_integer(Li) -> Li;
+literal({lop, 'not', X}, Bs) -> -variable(X, Bs);
+literal({'not', X}, Bs) -> -variable(X, Bs);
+literal(X, Bs) -> variable(X, Bs).
 
-snf_literals([Li|CL], Bs, Acc) when is_integer(Li) ->
-    snf_literals(CL, Bs, [Li|Acc]);
-snf_literals([{'not',X}|CL], Bs, Acc) ->
-    snf_literals(CL, Bs, [-variable(eval_sym(X,Bs), Bs)|Acc]);
-snf_literals([X|CL], Bs, Acc) ->
-    snf_literals(CL, Bs, [variable(eval_sym(X,Bs), Bs)|Acc]);
-snf_literals([], _Bs, Acc) ->
-    lists:reverse(Acc).
+variable({p, Name, Args}, Bs) ->
+    Sym = {Name, [arg(A) || A <- Args]},
+    case varp_nif:find_symbol(Bs#bs.vp, Sym) of
+	{_Type, V} when is_integer(V) -> V;
+	_ -> throw({symbol, Sym})
+    end;
+variable(X, _Bs) ->
+    throw({literal, X}).
 
-eval_sym({p,S,Args},_Bs) ->
-    {p,S,[eval_arg(A)||A<-Args]};
-eval_sym({bit_index,Sym,Index},Bs) ->
-    {p,Name,_Arg} = ESym = eval_sym(Sym,Bs),
-    EIndex = eval_arg(Index),
-    case maps:get(Name, Bs#bs.decls, undefined) of
-	undefined ->
-	    {bit_index,ESym,EIndex};
-	{PType,_Arity,Size} ->
-	    {PType,ESym,Size,EIndex}
-    end.
+arg(V) when is_integer(V) -> V;
+arg({const, V}) -> V;
+arg({uint, _, V}) -> V;
+arg(V) -> V.
 
-
-eval_arg(V) when is_integer(V) -> V;
-eval_arg({const,V}) -> V.
-
-variable({p,Name,Args}, Bs) ->
-    Var = {Name,Args},
-    case varp_nif:find_symbol(Bs#bs.vp, Var) of
-	false ->
-	    io:format("Error: Symbols are not present for ~p\n", [Var]),
-	    throw({error,{symbol, Var}});
-	{_Type,V} ->
-	    V
-    end.
+format_error({file, File, Reason}) ->
+    io_lib:format("~s: ~s", [File, file:format_error(Reason)]);
+format_error(truncated) ->
+    "the log ends inside a clause";
+format_error({bad_prefix, P}) ->
+    io_lib:format("not a binary log, prefix ~w", [P]);
+format_error({symbol, {Name, Args}}) ->
+    io_lib:format("the formula has no symbol ~s~p", [Name, Args]);
+format_error({tokens, Line, _}) ->
+    io_lib:format("cannot read the line ~s", [Line]);
+format_error({parse, Line, _}) ->
+    io_lib:format("cannot parse the line ~s", [Line]);
+format_error(Reason) ->
+    io_lib:format("~p", [Reason]).
 
 close_proof_output(Bs) ->
     case Bs#bs.proof_fd of

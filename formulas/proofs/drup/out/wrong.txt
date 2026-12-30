@@ -1,0 +1,3 @@
+% proof: 153 learnt clauses, 0 deleted, 0 checked (153 out of order), 153 not derivable from the formula alone; no refutation (0.00s)
+INVALID: 153 steps not derivable
+% ERROR
