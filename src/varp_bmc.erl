@@ -101,6 +101,15 @@ options() ->
 	description => "Prove an invariant by k-induction: TRUE, FALSE with a "
 	    "trace, or UNKNOWN past k-max."
       },
+     #{ long => "interpolate",
+	key => interpolate,
+	spec => {enum,[?BOOL]},
+	default => false,
+	description => "Prove an invariant by interpolation (McMillan): the "
+	    "proof of each unsatisfiable bound gives an over-approximation "
+	    "of the reachable states, iterated to a fixpoint. TRUE, FALSE "
+	    "with a trace, or UNKNOWN past k-max."
+      },
      #{ long => "incremental",
 	key => incremental,
 	spec => {enum,[?BOOL]},
@@ -198,11 +207,15 @@ drive(Do, Assignments, Formula0, GOpts0, Param) ->
 		 true -> incremental_target(Formula, Bound, GOpts, Do1);
 		 false -> false
 	     end,
-    case (not NoProps) andalso maps:get(induction, Param) of
-	true ->
+    case {(not NoProps) andalso maps:get(induction, Param),
+	  (not NoProps) andalso maps:get(interpolate, Param)} of
+	{true, _} ->
 	    induction(KMin, KMax, Step, Trace, Print, Formula, Bound,
 		      Do1, Assignments, GOpts#{ print => false, method => collect });
-	false ->
+	{_, true} ->
+	    interpolation(KMin, KMax, Step, Trace, Print, Formula, Bound,
+			  Do1, Assignments, GOpts#{ print => false, method => collect });
+	_ ->
 	    %% A model means different things in the two modes: refuting a
 	    %% property, or simply a run of the system. Say which.
 	    GOpts1 = GOpts#{ bmc_word => case NoProps of
@@ -301,6 +314,107 @@ istep_ind(K, KMax, Step, Trace, Print, Info, Kind, Do, As, GOpts) ->
 		    result(Print, "% ~s\n", [verdict(RS, AccS)]),
 		    {RS, AccS, BsS}
 	    end
+    end.
+
+%% ------------------------------------------------------------------
+%% Interpolation (--interpolate), McMillan 2003.  For the bound k the
+%% unrolling is split: A is the initial states R(0) and the first
+%% transition, B the transitions 1..k and the property failing in
+%% some step 1..k.  A and B together unsatisfiable means no violation
+%% within k steps of R; the proof's Craig interpolant I is a formula
+%% over the state at step 1 with A => I and I, B unsatisfiable: an
+%% over-approximation of the states one step from R, from which no
+%% violation is reachable within k-1 steps.  Shifted to step 0 it is
+%% added to R and the query repeated.  When a new image implies R,
+%% R is closed under the transition relation and the property holds
+%% in it: proved.  When some query is satisfiable with R larger than
+%% the initial states the counterexample may be spurious (R is an
+%% over-approximation), so the bound grows; with R the initial states
+%% it is real.  The interpolant comes from the proof log replayed
+%% in memory (varp_interpolate, varp_proof).
+%% ------------------------------------------------------------------
+
+interpolation(KMin, KMax, Step, Trace, Print, Formula, Bound, Do, As, GOpts) ->
+    case induction_target(Formula, Bound, GOpts) of
+	false ->
+	    result(Print, "bmc: --interpolate needs a system with an invariant "
+		   "or reach property as the formula (eventually is bounded "
+		   "only)\n", []),
+	    result(Print, "% ERROR\n", []),
+	    {?ERROR, "no invariant to prove", undefined};
+	{_Info, eventually} ->
+	    result(Print, "bmc: --interpolate proves invariant and reach "
+		   "properties, not eventually\n", []),
+	    result(Print, "% ERROR\n", []),
+	    {?ERROR, "not an invariant", undefined};
+	{Info, Kind} ->
+	    info(GOpts, Print, "bmc: interpolation, ~s ~s\n", [maps:get(name, Info), Kind]),
+	    %% the initial states themselves, k = 0
+	    {Base0, _} = varp_system:induction_formulas(Info, Kind, 0),
+	    {R0, Acc0, Bs0} = varp:do_run(Do, As, Base0, GOpts),
+	    case models(Acc0) of
+		[Model|_] when R0 =/= ?TIMEOUT ->
+		    result(Print, "bmc: counterexample at k=0\n", []),
+		    trace_out(Trace, Print, Model, GOpts),
+		    result(Print, "% FALSE\n", []),
+		    {R0, Acc0, Bs0};
+		_ when R0 =:= ?TIMEOUT; R0 =:= ?CANCEL; R0 =:= ?ERROR ->
+		    result(Print, "% ~s\n", [verdict(R0, Acc0)]),
+		    {R0, Acc0, Bs0};
+		_ ->
+		    kstep_itp(max(1, KMin), KMax, Step, Trace, Print, Info, Kind,
+			      Do, As, GOpts)
+	    end
+    end.
+
+kstep_itp(K, KMax, _Step, _Trace, Print, _Info, _Kind, _Do, _As, _GOpts)
+  when K > KMax ->
+    result(Print, "% UNKNOWN\n", []),
+    {?CONTINUE, [], undefined};
+kstep_itp(K, KMax, Step, Trace, Print, Info, Kind, Do, As, GOpts) ->
+    image_itp(K, [init], 0, KMax, Step, Trace, Print, Info, Kind, Do, As, GOpts).
+
+%% R: the states so far, the initial states and the images; I images
+%% taken at this bound
+image_itp(K, R, I, KMax, Step, Trace, Print, Info, Kind, Do, As, GOpts) ->
+    T0 = erlang:monotonic_time(),
+    Q = varp_interpolate:query(Info, Kind, K, R, As, Do, GOpts),
+    Ts = erlang:convert_time_unit(erlang:monotonic_time()-T0,
+				  native, microsecond) / 1000000,
+    case Q of
+	{sat, Acc, Bs} when I =:= 0 ->
+	    info(GOpts, Print, "bmc: k=~w SAT ~.2fs from the initial states\n", [K, Ts]),
+	    result(Print, "bmc: counterexample at k=~w\n", [K]),
+	    trace_out(Trace, Print, hd(models(Acc)), GOpts),
+	    result(Print, "% FALSE\n", []),
+	    {?DONE, Acc, Bs};
+	{sat, _Acc, _Bs} ->
+	    info(GOpts, Print, "bmc: k=~w SAT ~.2fs from image ~w: spurious, "
+		 "next bound\n", [K, Ts, I]),
+	    kstep_itp(K+Step, KMax, Step, Trace, Print, Info, Kind, Do, As, GOpts);
+	{unsat, Dag} ->
+	    Size = varp_interpolate:size(Dag),
+	    case varp_interpolate:implies(Dag, R, Info, As, Do, GOpts) of
+		true ->
+		    info(GOpts, Print, "bmc: k=~w UNSAT ~.2fs, image ~w of ~w gates "
+			 "implies the states so far: fixpoint\n", [K, Ts, I+1, Size]),
+		    result(Print, "bmc: proved by interpolation at k=~w, ~w images\n",
+			   [K, I+1]),
+		    result(Print, "% TRUE\n", []),
+		    {?INCONSISTENT, [], undefined};
+		false ->
+		    info(GOpts, Print, "bmc: k=~w UNSAT ~.2fs, image ~w of ~w gates\n",
+			 [K, Ts, I+1, Size]),
+		    image_itp(K, R ++ [{itp, Dag}], I+1, KMax, Step, Trace, Print,
+			      Info, Kind, Do, As, GOpts)
+	    end;
+	{error, Reason} ->
+	    result(Print, "bmc: interpolation failed: ~p\n", [Reason]),
+	    result(Print, "% ERROR\n", []),
+	    {?ERROR, Reason, undefined};
+	{Res, Acc, Bs} ->
+	    result(Print, "% ~s\n", [verdict(Res, Acc)]),
+	    {Res, Acc, Bs}
     end.
 
 %% With activity decay (a VSIDS heap) old learned clauses and activity

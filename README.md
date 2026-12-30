@@ -731,6 +731,7 @@ prints a counterexample as a trace, one row per step:
                 --bound <name>             the bound's meta variable  (k)
                 --trace <bool>             print the trace           (true)
                 --induction <bool>         prove an invariant by k-induction (false)
+                --interpolate <bool>       prove an invariant by interpolation (false)
                 --property <macro>         which property, e.g. dining_invariant
                 --incremental <bool>       one clause database for all bounds (true)
                 --saturate <N>             probe every new step at level N  (0)

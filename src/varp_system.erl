@@ -36,6 +36,7 @@
 -export([init_formula/1, next_formula/2, step_property/4, property_kind/2]).
 -export([induction_formulas/3]).
 -export([runs_formula/2]).
+-export([at/2, conj/1, disj/1]).
 
 -define(T, <<"$t">>).   %% step parameter of init/next/property macros
 -define(K, <<"$k">>).   %% bound parameter of the unrolled properties

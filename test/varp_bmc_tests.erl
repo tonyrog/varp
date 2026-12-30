@@ -222,6 +222,59 @@ induction_test_() ->
 	      ?assertEqual(4, value(M, <<"B">>, 6))
       end}}].
 
+%% interpolation: TRUE when an image implies the states so far, FALSE
+%% with a trace from the initial states, UNKNOWN past k-max; and it
+%% proves what k-induction cannot, an invariant over unreachable
+%% states
+interpolation_test_() ->
+    Sys = fun(Prop) ->
+		  lists:flatten(string:replace(read("die_hard_system.varp"),
+					       "reach B == 4;", Prop, all))
+	  end,
+    Run = fun(Text, KMax) ->
+		  varp_tc:run(Text, [{bmc,[{interpolate,true},{k_max,KMax}]}])
+	  end,
+    [{"0-inductive, one image", {timeout, 120,
+      fun() ->
+	      ?assertMatch({?INCONSISTENT, [], _}, Run(Sys("invariant B <= 5 and L <= 3;"), 4))
+      end}},
+     {"2-inductive, several images", {timeout, 120,
+      fun() ->
+	      ?assertMatch({?INCONSISTENT, [], _}, Run(Sys("invariant B + L <= 8;"), 4))
+      end}},
+     {"false, counterexample at k=6", {timeout, 120,
+      fun() ->
+	      {R, [M|_], _} = Run(Sys("invariant B != 4;"), 8),
+	      ?assert(R =:= ?DONE orelse R =:= ?CONTINUE),
+	      ?assertEqual(4, value(M, <<"B">>, 6)),
+	      ?assertEqual(undefined, value(M, <<"B">>, 7))
+      end}},
+     {"reach is the invariant not P", {timeout, 120,
+      fun() ->
+	      {R, [M|_], _} = Run(Sys("reach B == 4;"), 8),
+	      ?assert(R =:= ?DONE orelse R =:= ?CONTINUE),
+	      ?assertEqual(4, value(M, <<"B">>, 6))
+      end}},
+     {"unreachable state, unknown to induction at k=3", {timeout, 120,
+      fun() ->
+	      ?assertMatch({?CONTINUE, [], _}, Run(Sys("reach B == 6;"), 3))
+      end}},
+     {"unreachable state, proved at k=7", {timeout, 300,
+      fun() ->
+	      ?assertMatch({?INCONSISTENT, [], _}, Run(Sys("reach B == 6;"), 8))
+      end}},
+     {"island with long simple paths: induction unknown, interpolation proves", {timeout, 300,
+      fun() ->
+	      Island = read("island_system.varp"),
+	      ?assertMatch({?CONTINUE, [], _},
+			   varp_tc:run(Island, [{bmc,[{induction,true},{k_max,6}]}])),
+	      ?assertMatch({?INCONSISTENT, [], _}, Run(Island, 6))
+      end}},
+     {"eventually is not an invariant", {timeout, 60,
+      fun() ->
+	      ?assertMatch({?ERROR, _, _}, Run(Sys("eventually B == 4;"), 4))
+      end}}].
+
 %% deadlock freedom of the ordered dining philosophers, proved with a
 %% strengthening invariant selected by --property; the same lemma on
 %% the deadlocking version is refuted at k=n

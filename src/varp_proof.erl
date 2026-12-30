@@ -34,6 +34,7 @@
 -export([open/0, close/1, add/3, steps/1]).
 -export([clone/2, replay/2]).
 -export([core/1, chains/1, cnf/1, rules/1, given/1, format_summary/1]).
+-export([cixs/1, refuted_step/1, step_clauses/1]).
 
 -include("varp.hrl").
 
@@ -90,6 +91,26 @@ rules({memory, T}) ->
 	[] -> []
     end.
 
+%% the clause index in the clone (and in the instance it was taken
+%% from: a clone keeps the indices) of every clause of the cnf,
+%% #{Id => Cix}
+cixs({memory, T}) ->
+    case ets:lookup(T, cixs) of
+	[{cixs, M}] -> M;
+	[] -> #{}
+    end.
+
+%% the step that derived the empty clause, or false
+refuted_step({memory, T}) ->
+    case ets:lookup(T, refuted_step) of
+	[{refuted_step, N}] -> N;
+	[] -> false
+    end.
+
+%% the learnt clauses by step, #{N => Clause}
+step_clauses(P) ->
+    maps:from_list([{N, C} || {N, a, C} <- steps(P)]).
+
 %% the steps that were true by a fact of the build, #{N => true}
 given({memory, T}) ->
     maps:from_list([{N, true} || {{given, N}, true} <- ets:tab2list(T)]).
@@ -145,6 +166,7 @@ replay_(P = {memory, T}, Bs) ->
 	    debug_failed(St),
 	    debug_opaque(St),
 	    Summary = mark(St),
+	    ets:insert(T, {refuted_step, maps:get(refuted, St)}),
 	    ets:insert(T, {core, maps:get(core, Summary)}),
 	    ets:insert(T, {summary, Summary}),
 	    Summary
@@ -249,6 +271,7 @@ snapshot(T, Vp) ->
 		  end
 	  end, {[], #{}, 0, 1}, Cixs),
     ets:insert(T, {cnf, lists:reverse(Clauses), MaxVar}),
+    ets:insert(T, {cixs, maps:from_list([{Id, Cix} || {Cix, Id} <- maps:to_list(Ids)])}),
     ets:insert(T, {rules, snapshot_rules(Vp, 0, varp_nif:rule_count(Vp), [])}),
     Ids.
 
